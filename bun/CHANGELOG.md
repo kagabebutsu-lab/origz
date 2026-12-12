@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.1.2 — 2026-12-13
+
+- Gemini web still returned an empty 400 with raw Cookie-header
+  requests. Requests now go through a curl_cffi session with a real
+  cookie jar (`.google.com`, secure) and the chrome145 fingerprint,
+  account language from `TuX5cc`, `_reqid` in the web client's range,
+  and cookie rotation/persistence through the same session.
+
 ## v2.1.1 — 2026-12-13
 
 - Gemini web 400 with empty body: the old Bard `[[text], None, None]`

@@ -180,7 +180,7 @@ esac
     const { origzHome } = sandbox();
     const version = run(origzHome, ["--version"]);
     expect(version.exitCode).toBe(0);
-    expect(version.stdout.toString()).toContain("2.1.1");
+    expect(version.stdout.toString()).toContain("2.1.2");
     expect(run(origzHome, ["--help"]).exitCode).toBe(0);
   });
 });
@@ -209,7 +209,7 @@ spec = importlib.util.spec_from_file_location("bridge", "bridge/bridge.py")
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 html = '{"SNlM0e":"at1","cfb2h":"bl1","FdrFJe":"sid1"}'
 tokens = m.extract_gemini_tokens(html)
-assert tokens == {"at": "at1", "bl": "bl1", "f_sid": "sid1"}, tokens
+assert tokens == {"at": "at1", "bl": "bl1", "f_sid": "sid1", "language": "en"}, tokens
 for partial in ["Hel", "Hello ]] world"]:
     inner = json.dumps([None,None,None,None,[[None,[partial]]]])
     frame = json.dumps([["wrb.fr",None,inner]])

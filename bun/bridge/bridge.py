@@ -646,7 +646,8 @@ def extract_gemini_tokens(html):
     def grab(key):
         m = re.search(rf'"{key}":"([^"]+)"', html)
         return m.group(1) if m else None
-    return {"at": grab("SNlM0e"), "bl": grab("cfb2h"), "f_sid": grab("FdrFJe")}
+    return {"at": grab("SNlM0e"), "bl": grab("cfb2h"),
+            "f_sid": grab("FdrFJe"), "language": grab("TuX5cc") or "en"}
 
 
 def _sanitize(text):
@@ -759,52 +760,108 @@ def _refresh_gemini_cookies(cookie_file, cookies, response):
         pass
 
 
-def gemini_send(account, text):
-    """Gemini web chat using the extracted Google session cookies.
+def _gemini_session(rq, cookies):
+    """curl_cffi session with a real cookie jar, chrome145 fingerprint.
 
-    Mirrors the web UI request: bl/f.sid/hl/_reqid/rt query params from
-    the /app page, X-Same-Domain + Origin headers, streamed response
-    parsed frame by frame with partial events for the TUI.
+    Sending cookies as a raw Cookie header with the generic "chrome"
+    impersonation gets an empty 400 from StreamGenerate; the maintained
+    gemini_webapi client uses a session jar + chrome145 (avoids Device
+    Bound Session Credentials rejection).
     """
+    session = None
+    impersonate = "chrome"
+    for target in ("chrome145", "chrome"):
+        try:
+            session = rq.Session(impersonate=target)
+            impersonate = target
+            break
+        except Exception:
+            continue
+    if session is None:
+        raise RuntimeError("curl_cffi Session unavailable — reinstall bridge deps")
+    for part in cookies.split(";"):
+        if "=" in part:
+            name, value = part.strip().split("=", 1)
+            if name and value:
+                try:
+                    session.cookies.set(name, value, domain=".google.com", secure=True)
+                except Exception:
+                    session.cookies.set(name, value)
+    return session, impersonate
+
+
+def _persist_session_cookies(cookie_file, session, fallback):
+    try:
+        jar = {}
+        for part in fallback.split(";"):
+            if "=" in part:
+                k, v = part.strip().split("=", 1)
+                jar[k] = v
+        for cookie in session.cookies.jar:
+            if cookie.name in GEMINI_COOKIES and cookie.value:
+                jar[cookie.name] = cookie.value
+        cookie_file.write_text("; ".join(f"{k}={v}" for k, v in jar.items()))
+        os.chmod(cookie_file, 0o600)
+        return cookie_file.read_text().strip()
+    except Exception:
+        return fallback
+
+
+def gemini_send(account, text):
+    """Gemini web chat using the extracted Google session cookies."""
     import random
+    import uuid as _uuid
     rq, *_ = deps()
     cookie_file = account_dir(account) / "gemini-cookies.txt"
     if not cookie_file.exists():
         raise RuntimeError(f"no Gemini login for {account} — Ctrl+L and pick a browser profile signed in to Google")
-    cookies = _rotate_gemini_cookies(rq, cookie_file, cookie_file.read_text().strip())
-    h = {"Cookie": cookies, "Referer": "https://gemini.google.com/app",
-         "Origin": "https://gemini.google.com"}
-    r = rq.get("https://gemini.google.com/app", headers=h, impersonate="chrome", timeout=20)
+    cookies = cookie_file.read_text().strip()
+    session, impersonate = _gemini_session(rq, cookies)
+    # Rotate __Secure-1PSIDTS through the same session (throttled).
+    try:
+        if time.time() - cookie_file.stat().st_mtime > 60:
+            session.post("https://accounts.google.com/RotateCookies",
+                         headers={"Content-Type": "application/json",
+                                  "Origin": "https://accounts.google.com"},
+                         data='[000,"-0000000000000000000"]', timeout=20)
+            cookies = _persist_session_cookies(cookie_file, session, cookies)
+    except Exception:
+        pass
+    gemini_headers = {
+        "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+        "Origin": "https://gemini.google.com",
+        "Referer": "https://gemini.google.com/",
+    }
+    r = session.get("https://gemini.google.com/app", headers=gemini_headers, timeout=20)
     if r.status_code != 200:
-        log = _log_gemini_error(account, r.status_code, r.text)
+        log = _log_gemini_error(account, r.status_code, r.text,
+                                f"impersonate: {impersonate}\nphase: init")
         raise RuntimeError(
             f"gemini.google.com -> {r.status_code}: {_sanitize(r.text)[:300]}"
             + (f" (log: {log})" if log else ""))
-    _refresh_gemini_cookies(cookie_file, cookies, r)
-    cookies = cookie_file.read_text().strip()
-    h["Cookie"] = cookies
+    cookies = _persist_session_cookies(cookie_file, session, cookies)
     tokens = extract_gemini_tokens(r.text)
     if not tokens["at"]:
         raise RuntimeError("Gemini token (SNlM0e) not found — profile may not be signed in to Google; Ctrl+L again")
-    params = {"hl": "en", "_reqid": str(random.randint(100000, 999999)), "rt": "c"}
+    language = tokens["language"]
+    params = {"hl": language, "_reqid": str(random.randint(10000, 99999)), "rt": "c"}
     if tokens["bl"]:
         params["bl"] = tokens["bl"]
     if tokens["f_sid"]:
         params["f.sid"] = tokens["f_sid"]
-    import uuid as _uuid
     request_uuid = str(_uuid.uuid4()).upper()
-    payload = build_gemini_payload(text, request_uuid)
+    payload = build_gemini_payload(text, request_uuid, language)
     url = ("https://gemini.google.com/_/BardChatUi/data/"
            "assistant.lamda.BardFrontendService/StreamGenerate")
-    r = rq.post(url, params=params,
-                headers={**h, "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-                         "X-Same-Domain": "1",
-                         "x-goog-ext-525005358-jspb": f'["{request_uuid}",1]'},
-                data={"at": tokens["at"], "f.req": payload},
-                impersonate="chrome", timeout=120, stream=True)
+    r = session.post(url, params=params,
+                     headers={**gemini_headers, "X-Same-Domain": "1",
+                              "x-goog-ext-525005358-jspb": f'["{request_uuid}",1]'},
+                     data={"at": tokens["at"], "f.req": payload},
+                     timeout=120, stream=True)
     if r.status_code != 200:
         body = r.text
         diagnostics = (
+            f"impersonate: {impersonate} language: {language}\n"
             f"params: {sorted(params)}\n"
             f"tokens: at={'yes' if tokens['at'] else 'no'} "
             f"bl={'yes' if tokens['bl'] else 'no'} "
@@ -816,7 +873,7 @@ def gemini_send(account, text):
         raise RuntimeError(
             f"Gemini StreamGenerate -> {r.status_code}: {_sanitize(body)[:300]}"
             + (f" (log: {log})" if log else ""))
-    _refresh_gemini_cookies(cookie_file, cookies, r)
+    cookies = _persist_session_cookies(cookie_file, session, cookies)
     best, last_emit = "", 0.0
     try:
         lines = r.iter_lines()
