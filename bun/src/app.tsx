@@ -1,0 +1,302 @@
+import { TextAttributes } from "@opentui/core";
+import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Bridge, ensureBridgeDeps, hasLogin, loadConfig, saveConfig, type Config } from "./bridge";
+
+const T = {
+  bg: "#0b0e14", panel: "#11151f", border: "#232a3a", text: "#e6e9f0",
+  muted: "#8b93a7", accent: "#7dd3fc", green: "#4ade80", yellow: "#facc15",
+  red: "#f87171", violet: "#c4b5fd",
+};
+const VIEWS = ["Chat", "Feed", "Goals", "Ideas", "Tasks", "Mail", "Files"] as const;
+type View = (typeof VIEWS)[number];
+const PANEL_METHOD: Record<string, [string, any]> = {
+  Feed: ["feed.list", { limit: 20 }], Goals: ["goals.list", null],
+  Ideas: ["api.idea-cards.list", null], Tasks: ["tasks.list", null],
+  Mail: ["email.threads.list", null],
+};
+
+interface Msg { role: string; text: string }
+interface Thread { id: string; title: string; pinned: boolean }
+interface Candidate { index: number; browser: string; profile: string; expiry_ms: number }
+
+function summarize(value: any): string[] {
+  const list = value?.units ?? value?.goals ?? value?.cards ?? value?.ideas ??
+    value?.schedules ?? value?.threads ?? value?.data ?? (Array.isArray(value) ? value : null);
+  if (!Array.isArray(list)) return JSON.stringify(value, null, 2).split("\n").slice(0, 60);
+  if (!list.length) return ["(empty)"];
+  return list.slice(0, 50).map((item: any) => {
+    const title = item.title ?? item.name ?? item.subject ?? item.id ?? "item";
+    const extra = item.status ?? item.cadence ?? item.summary ?? item.snippet ?? "";
+    return `• ${title}${extra ? ` — ${String(extra).slice(0, 90)}` : ""}`;
+  });
+}
+
+export function App() {
+  const renderer = useRenderer();
+  const { width } = useTerminalDimensions();
+  const [cfg, setCfg] = useState<Config>(() => loadConfig());
+  const [account, setAccount] = useState(cfg.default);
+  const [view, setView] = useState<View>("Chat");
+  const [msgs, setMsgs] = useState<Msg[]>([{
+    role: "origz",
+    text: hasLogin(cfg.default)
+      ? "Siap. Ketik prompt, Enter kirim. Tab: daftar chat · Ctrl+L: login/ganti profil · Alt+1..7: panel · F1: bantuan"
+      : "Belum login. Tekan Ctrl+L, pilih profil browser yang sudah login muse.ai.",
+  }]);
+  const [input, setInput] = useState("");
+  const [status, setStatus] = useState("starting…");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [threads, setThreads] = useState<Thread[]>([]);
+  const [activeThread, setActiveThread] = useState<string | null>(null);
+  const [sidebarFocus, setSidebarFocus] = useState(false);
+  const [threadSel, setThreadSel] = useState(0);
+  const [panelLines, setPanelLines] = useState<string[]>([]);
+  const [picker, setPicker] = useState<Candidate[] | null>(null);
+  const [pickerSel, setPickerSel] = useState(0);
+  const [help, setHelp] = useState(false);
+  const bridgeRef = useRef<Bridge | null>(null);
+  const busySince = useRef(0);
+  const [, setTick] = useState(0);
+
+  const bridge = useCallback(async () => {
+    if (!bridgeRef.current) {
+      await ensureBridgeDeps(setStatus);
+      bridgeRef.current = new Bridge();
+    }
+    return bridgeRef.current;
+  }, []);
+
+  const run = useCallback(async (label: string, fn: (b: Bridge) => Promise<void>) => {
+    setBusy(label); busySince.current = Date.now();
+    try { await fn(await bridge()); }
+    catch (e: any) { setStatus(`error: ${e.message}`); setMsgs(m => [...m, { role: "origz", text: `error: ${e.message}` }]); }
+    finally { setBusy(null); }
+  }, [bridge]);
+
+  const loadThreads = useCallback(() => run("loading chats", async b => {
+    setThreads(await b.call({ cmd: "threads", account }));
+    setStatus("chats loaded");
+  }), [account, run]);
+
+  const openPanel = useCallback((v: View) => {
+    setView(v);
+    if (v === "Chat") return;
+    if (v === "Files") { setPanelLines(["Files arrive in chat replies; ask Muse to list them."]); return; }
+    run(`loading ${v}`, async b => {
+      const [method, body] = PANEL_METHOD[v];
+      setPanelLines(summarize(await b.call({ cmd: "call", account, method, body })));
+      setStatus(v);
+    });
+  }, [account, run]);
+
+  const login = useCallback(() => run("scanning browser profiles", async b => {
+    const candidates: Candidate[] = await b.call({ cmd: "candidates", account });
+    if (!candidates.length) {
+      setMsgs(m => [...m, { role: "origz", text: "Nggak ada login muse.ai di profil browser mana pun. Login dulu di muse.ai (Firefox/Chrome/Brave/Arc/Edge), lalu Ctrl+L lagi." }]);
+      setStatus("no browser login found");
+      return;
+    }
+    setPicker(candidates); setPickerSel(0);
+    setStatus(`${candidates.length} profil ditemukan — pilih satu`);
+  }), [account, run]);
+
+  const useCandidate = useCallback((c: Candidate) => {
+    setPicker(null);
+    run(`login dari ${c.browser} · ${c.profile}`, async b => {
+      const res = await b.call({ cmd: "use_candidate", account, index: c.index });
+      setMsgs(m => [...m, { role: "origz", text: `Login OK dari ${res.source} — vm ${res.vm_id}, ${res.sessions} sessions. Chat siap.` }]);
+      setStatus("login OK");
+      setThreads(await b.call({ cmd: "threads", account }));
+    });
+  }, [account, run]);
+
+  const send = useCallback((text: string) => {
+    const cmd = text.trim();
+    if (cmd.startsWith("/")) {
+      const [name, ...rest] = cmd.slice(1).split(/\s+/);
+      if (name === "login") return login();
+      if (name === "help") return setHelp(true);
+      if (name === "threads" || name === "chats") { setSidebarFocus(true); return loadThreads(); }
+      if (name === "main") { setActiveThread(null); setStatus("main chat"); return; }
+      if (name === "new") return run("new side chat", async b => {
+        const res = await b.call({ cmd: "new_session", account, title: rest.join(" ") || undefined });
+        setActiveThread(res.session_id);
+        setMsgs([{ role: "origz", text: "Side chat baru. Ketik prompt pertama." }]);
+        setThreads(await b.call({ cmd: "threads", account }));
+      });
+      if (name === "add" && rest.length === 2) {
+        const next = { ...cfg, accounts: [...cfg.accounts.filter(a => a.name !== rest[1]), { name: rest[1], provider: rest[0] }] };
+        setCfg(next); saveConfig(next); setAccount(rest[1]);
+        setStatus(`added ${rest[1]} — Ctrl+L buat login`);
+        return;
+      }
+      if (name === "account" && rest[0]) {
+        if (cfg.accounts.some(a => a.name === rest[0])) {
+          setAccount(rest[0]); setActiveThread(null); setThreads([]);
+          setStatus(`switched to ${rest[0]}`);
+        } else setStatus(`no account ${rest[0]} — /add muse ${rest[0]}`);
+        return;
+      }
+      const panel = VIEWS.find(v => v.toLowerCase() === name);
+      if (panel) return openPanel(panel);
+      setStatus(`unknown /${name} — /help /login /add /account /new /main /threads`);
+      return;
+    }
+    setMsgs(m => [...m, { role: "you", text }]);
+    run(`${account} lagi mikir`, async b => {
+      const res = await b.call({ cmd: "send", account, text, thread: activeThread, wait: 300 });
+      setMsgs(m => [...m, { role: account, text: res.reply ?? res.note ?? "(no reply)" }]);
+      setStatus("selesai");
+    });
+  }, [account, activeThread, cfg, loadThreads, login, openPanel, run]);
+
+  useEffect(() => {
+    const t = setInterval(() => setTick(x => x + 1), 500);
+    if (hasLogin(account)) loadThreads();
+    else setStatus("Ctrl+L buat login");
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useKeyboard(key => {
+    if (picker) {
+      if (key.name === "escape" || key.name === "q") setPicker(null);
+      else if (key.name === "down" || key.name === "j") setPickerSel(s => Math.min(s + 1, picker.length - 1));
+      else if (key.name === "up" || key.name === "k") setPickerSel(s => Math.max(s - 1, 0));
+      else if (key.name === "return") useCandidate(picker[pickerSel]);
+      else if (/^[1-9]$/.test(key.name)) {
+        const i = Number(key.name) - 1;
+        if (picker[i]) useCandidate(picker[i]);
+      }
+      return;
+    }
+    if (help) { setHelp(false); return; }
+    if ((key.ctrl && key.name === "l") || key.sequence === "\x0c") return login();
+    if (key.ctrl && key.name === "c") {
+      if (input) setInput("");
+      else renderer.destroy();
+      return;
+    }
+    if (key.name === "f1") return setHelp(true);
+    if (key.meta && /^[1-7]$/.test(key.name)) return openPanel(VIEWS[Number(key.name) - 1]);
+    if (key.ctrl && key.name === "n") return send("/new");
+    if (key.ctrl && key.name === "b") { setSidebarFocus(f => !f); return; }
+    if (key.name === "tab") {
+      setView("Chat");
+      setSidebarFocus(f => !f);
+      if (!sidebarFocus && !threads.length) loadThreads();
+      return;
+    }
+    if (sidebarFocus) {
+      if (key.name === "escape") setSidebarFocus(false);
+      else if (key.name === "down" || key.name === "j") setThreadSel(s => Math.min(s + 1, threads.length - 1));
+      else if (key.name === "up" || key.name === "k") setThreadSel(s => Math.max(s - 1, 0));
+      else if (key.name === "return" && threads[threadSel]) {
+        const t = threads[threadSel];
+        setActiveThread(t.id); setSidebarFocus(false);
+        run("loading thread", async b => {
+          const lines: Msg[] = await b.call({ cmd: "history", account, thread: t.id, limit: 30 });
+          setMsgs(lines.length ? lines : [{ role: "origz", text: "(empty thread)" }]);
+          setStatus(t.title);
+        });
+      }
+    }
+  });
+
+  const elapsed = busy ? Math.floor((Date.now() - busySince.current) / 1000) : 0;
+  const showSidebar = width >= 90;
+
+  return (
+    <box width="100%" height="100%" flexDirection="column" backgroundColor={T.bg}>
+      <box flexDirection="row" height={3} border borderColor={T.border} backgroundColor={T.panel} paddingX={1} gap={1}>
+        <text fg={T.accent} attributes={TextAttributes.BOLD}>◆ origz</text>
+        {VIEWS.map((v, i) => (
+          <box key={v} onMouseDown={() => openPanel(v)} backgroundColor={view === v ? T.accent : undefined} paddingX={1}>
+            <text fg={view === v ? T.bg : T.muted}>{i + 1} {v}</text>
+          </box>
+        ))}
+        <box flexGrow={1} />
+        <text fg={T.violet}>{account}{activeThread ? " · side chat" : " · main"}</text>
+      </box>
+
+      <box flexDirection="row" flexGrow={1} minHeight={0}>
+        {showSidebar && view === "Chat" && (
+          <box width={32} border borderColor={sidebarFocus ? T.accent : T.border} backgroundColor={T.panel}
+               flexDirection="column" paddingX={1} title={sidebarFocus ? "Chats — j/k Enter" : "Chats — Tab"}>
+            <box onMouseDown={() => { setActiveThread(null); setSidebarFocus(false); setStatus("main chat"); }}>
+              <text fg={T.accent}>{activeThread ? "○" : "●"} main chat</text>
+            </box>
+            {threads.length === 0 && <text fg={T.muted}>Tab: load side chats</text>}
+            {threads.map((t, i) => (
+              <box key={t.id} onMouseDown={() => { setThreadSel(i); setSidebarFocus(true); }}>
+                <text fg={sidebarFocus && i === threadSel ? T.text : T.muted} wrapMode="none">
+                  {activeThread === t.id ? "●" : t.pinned ? "📌" : "○"} {t.title.slice(0, 26)}
+                </text>
+              </box>
+            ))}
+            <text fg={T.muted}>Ctrl+N new · Ctrl+L login</text>
+          </box>
+        )}
+
+        <box flexGrow={1} flexDirection="column" minHeight={0}>
+          {view === "Chat" ? (
+            <>
+              <scrollbox flexGrow={1} minHeight={0} stickyScroll stickyStart="bottom"
+                         border borderColor={T.border} backgroundColor={T.panel} paddingX={1}>
+                {msgs.map((m, i) => (
+                  <box key={i} flexDirection="column" marginBottom={1}>
+                    <text fg={m.role === "you" ? T.green : m.role === "origz" ? T.yellow : T.accent}
+                          attributes={TextAttributes.BOLD}>{m.role}</text>
+                    <text fg={T.text} wrapMode="word">{m.text}</text>
+                  </box>
+                ))}
+                {busy && <text fg={T.yellow}>◐ {busy}… {elapsed}s</text>}
+              </scrollbox>
+              <box height={3} border borderColor={sidebarFocus ? T.border : T.accent} backgroundColor={T.panel} paddingX={1}>
+                <input value={input} onInput={setInput} focused={!sidebarFocus && !picker && !help}
+                       placeholder="Ketik prompt… Enter kirim · /help · Ctrl+L login"
+                       onSubmit={() => { if (input.trim()) { send(input); setInput(""); } }} />
+              </box>
+            </>
+          ) : (
+            <scrollbox flexGrow={1} minHeight={0} border borderColor={T.border} backgroundColor={T.panel} paddingX={1} title={view}>
+              {busy && <text fg={T.yellow}>◐ {busy}… {elapsed}s</text>}
+              {panelLines.map((line, i) => <text key={i} fg={T.text} wrapMode="word">{line}</text>)}
+            </scrollbox>
+          )}
+        </box>
+      </box>
+
+      <box height={1} paddingX={1} flexDirection="row" gap={2}>
+        <text fg={busy ? T.yellow : T.muted}>{busy ? `◐ ${busy}… ${elapsed}s` : status}</text>
+        <box flexGrow={1} />
+        <text fg={T.muted}>Ctrl+L login · Tab chats · Alt+1..7 panel · F1 help · Ctrl+C quit</text>
+      </box>
+
+      {picker && (
+        <box position="absolute" left={Math.max(2, Math.floor(width / 2) - 40)} top={4} width={80}
+             border borderColor={T.accent} backgroundColor={T.panel} flexDirection="column" paddingX={2} paddingY={1}
+             title={`Login ${account} — pilih profil browser`}>
+          {picker.map((c, i) => (
+            <box key={c.index} onMouseDown={() => useCandidate(c)}
+                 backgroundColor={i === pickerSel ? T.accent : undefined} paddingX={1}>
+              <text fg={i === pickerSel ? T.bg : T.text}>
+                {i + 1}. {c.browser} · {c.profile}
+                {c.expiry_ms ? ` · expires in ${Math.max(0, Math.floor((c.expiry_ms - Date.now()) / 86400000))}d` : ""}
+              </text>
+            </box>
+          ))}
+          <text fg={T.muted}>↑↓/angka/klik pilih · Enter impor · Esc batal. Profil = akun muse.ai yang login di situ.</text>
+        </box>
+      )}
+
+      {help && (
+        <box position="absolute" left={Math.max(2, Math.floor(width / 2) - 40)} top={3} width={80}
+             border borderColor={T.accent} backgroundColor={T.panel} flexDirection="column" paddingX={2} paddingY={1} title="Help">
+          <text fg={T.text}>{"Ctrl+L login (picker profil browser)\nTab sidebar chats · j/k Enter buka · klik juga bisa\nCtrl+N side chat baru · Alt+1..7 Chat/Feed/Goals/Ideas/Tasks/Mail/Files\nKlik tab header buat pindah section\n/login /add muse <nama> /account <nama> /new /main /threads /feed…\nCtrl+C kosongkan input / quit · F1 help ini"}</text>
+        </box>
+      )}
+    </box>
+  );
+}

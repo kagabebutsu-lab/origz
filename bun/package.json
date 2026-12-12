@@ -1,0 +1,24 @@
+{
+  "name": "origz",
+  "version": "1.0.0",
+  "type": "module",
+  "bin": {
+    "origz": "src/main.tsx"
+  },
+  "scripts": {
+    "start": "bun src/main.tsx",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@opentui/core": "0.9.12",
+    "@opentui/core-darwin-arm64": "0.9.12",
+    "@opentui/core-darwin-x64": "0.9.12",
+    "@opentui/react": "0.9.12",
+    "react": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "@types/react": "19.3.3",
+    "typescript": "7.0.2"
+  }
+}

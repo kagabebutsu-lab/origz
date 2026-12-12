@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""origz transport bridge.
+
+Protocol ported manually from nikships/muse-cli (MIT, see LICENSE-muse-cli):
+HTTPS auth with Chrome TLS impersonation (curl_cffi), WebSocket +
+Noise_XX_25519_AESGCM_SHA256, protobuf envelopes, route table.
+Speaks JSON lines on stdin/stdout to the Bun app. One gateway connection
+is kept alive per account for the life of the process.
+"""
+import hashlib, json, os, re, shutil, sqlite3, struct, sys, tempfile, threading, time, urllib.parse, uuid
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36")
+SERVICE_IDS = {"daemon": 0, "sentinel": 1, "vault": 2, "authd": 3, "ssh_access": 4, "yolk": 5}
+ROUTES = {e["method"]: e for e in json.loads((HERE / "routes.json").read_text())}
+ORIGZ_HOME = Path(os.environ.get("ORIGZ_HOME", Path.home() / ".origz"))
+
+
+def deps():
+    from curl_cffi import requests as rq
+    from curl_cffi.requests import WebSocket
+    from noise.connection import NoiseConnection, Keypair
+    from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+    pool = descriptor_pool.DescriptorPool()
+    for i in (0, 1):
+        fd = descriptor_pb2.FileDescriptorProto()
+        fd.ParseFromString((HERE / f"desc{i}.bin").read_bytes())
+        pool.Add(fd)
+    def msg(name):
+        return message_factory.GetMessageClass(pool.FindMessageTypeByName(name))
+    return rq, WebSocket, NoiseConnection, Keypair, msg
+
+
+def headers(cookies, access=None):
+    h = {"User-Agent": UA, "Referer": "https://muse.ai/", "Origin": "https://muse.ai",
+         "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty",
+         "Accept": "application/json", "Content-Type": "application/json", "Cookie": cookies}
+    if access:
+        h["Authorization"] = f"Bearer {access}"
+    return h
+
+
+def cookie_path(account):
+    return ORIGZ_HOME / "accounts" / account / "muse-cookies.txt"
+
+
+def load_cookies(account):
+    p = cookie_path(account)
+    if not p.exists():
+        raise RuntimeError(f"no login for {account} — press Ctrl+L and pick a browser profile")
+    return p.read_text().strip()
+
+
+def save_cookies(account, cookies):
+    p = cookie_path(account)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(cookies)
+    os.chmod(p, 0o600)
+
+
+# ---------------------------------------------------------------- candidates
+def _copy_db(db):
+    fd, tmp = tempfile.mkstemp(suffix=".sqlite")
+    os.close(fd)
+    shutil.copyfile(db, tmp)
+    for suffix in ("-wal", "-shm", "-journal"):
+        side = Path(str(db) + suffix)
+        if side.exists():
+            shutil.copyfile(side, tmp + suffix)
+    return tmp
+
+
+def firefox_candidates():
+    home = Path.home()
+    roots = [home / "Library/Application Support/Firefox/Profiles", home / ".mozilla/firefox",
+             home / "snap/firefox/common/.mozilla/firefox",
+             home / ".var/app/org.mozilla.firefox/.mozilla/firefox"]
+    if os.environ.get("APPDATA"):
+        roots.append(Path(os.environ["APPDATA"]) / "Mozilla/Firefox/Profiles")
+    out, now_ms = [], int(time.time() * 1000)
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for profile in sorted(root.iterdir()):
+            db = profile / "cookies.sqlite"
+            if not db.exists():
+                continue
+            try:
+                tmp = _copy_db(db)
+                conn = sqlite3.connect(tmp)
+                rows = conn.execute(
+                    "SELECT name,value,expiry FROM moz_cookies WHERE host IN ('muse.ai','.muse.ai') AND originAttributes=''").fetchall()
+                conn.close(); os.unlink(tmp)
+            except Exception:
+                continue
+            parts, hatch_exp = [], 0
+            for name, value, expiry in rows:
+                exp_ms = expiry if expiry > 10_000_000_000 else expiry * 1000
+                if 0 < exp_ms < now_ms or not value:
+                    continue
+                if name == "hatch_sess":
+                    hatch_exp = exp_ms
+                parts.append(f"{name}={value}")
+            if hatch_exp:
+                out.append({"browser": "firefox", "profile": profile.name,
+                            "cookies": "; ".join(parts), "expiry_ms": hatch_exp})
+    return out
+
+
+def chromium_candidates():
+    if sys.platform != "darwin":
+        return []
+    browsers = [("chrome", "Google/Chrome", "Chrome Safe Storage"),
+                ("brave", "BraveSoftware/Brave-Browser", "Brave Safe Storage"),
+                ("arc", "Arc/User Data", "Arc Safe Storage"),
+                ("edge", "Microsoft Edge", "Microsoft Edge Safe Storage"),
+                ("chromium", "Chromium", "Chromium Safe Storage")]
+    base = Path.home() / "Library/Application Support"
+    now_us = int((time.time() + 11_644_473_600) * 1_000_000)
+    out = []
+    for name, rel, item in browsers:
+        root = base / rel
+        if not root.is_dir():
+            continue
+        for profile in sorted(p for p in root.iterdir() if p.is_dir()):
+            db = next((profile / r for r in ("Network/Cookies", "Cookies") if (profile / r).exists()), None)
+            if not db:
+                continue
+            try:
+                tmp = _copy_db(db)
+                conn = sqlite3.connect(tmp)
+                rows = conn.execute(
+                    "SELECT host_key,name,encrypted_value,expires_utc FROM cookies WHERE host_key IN ('muse.ai','.muse.ai')").fetchall()
+                conn.close(); os.unlink(tmp)
+            except Exception:
+                continue
+            rows = [r for r in rows if r[3] == 0 or r[3] > now_us]
+            if not any(r[1] == "hatch_sess" for r in rows):
+                continue
+            import subprocess
+            pw = subprocess.run(["security", "find-generic-password", "-s", item, "-w"],
+                                capture_output=True, text=True)
+            if pw.returncode != 0 or not pw.stdout.strip():
+                continue
+            key = hashlib.pbkdf2_hmac("sha1", pw.stdout.strip().encode(), b"saltysalt", 1003, 16)
+            parts = []
+            for host, cname, encrypted, _ in rows:
+                value = _decrypt_chromium(encrypted, key, host)
+                if value:
+                    parts.append(f"{cname}={value}")
+            if any(p.startswith("hatch_sess=") for p in parts):
+                out.append({"browser": name, "profile": profile.name,
+                            "cookies": "; ".join(parts), "expiry_ms": 0})
+    return out
+
+
+def _decrypt_chromium(encrypted, key, host):
+    if not encrypted.startswith(b"v10"):
+        return None
+    try:
+        from Crypto.Cipher import AES
+    except ImportError:
+        try:
+            from Cryptodome.Cipher import AES
+        except ImportError:
+            return None
+    data = encrypted[3:]
+    plain = AES.new(key, AES.MODE_CBC, b" " * 16).decrypt(data)
+    plain = plain[:-plain[-1]] if plain else plain
+    digest = hashlib.sha256(host.encode()).digest()
+    if len(plain) > 32 and plain[:32] == digest:
+        plain = plain[32:]
+    try:
+        return plain.decode()
+    except UnicodeDecodeError:
+        return None
+
+
+def candidates():
+    all_ = firefox_candidates() + chromium_candidates()
+    seen, out = set(), []
+    for c in sorted(all_, key=lambda c: -c["expiry_ms"]):
+        hatch = next((p.strip() for p in c["cookies"].split(";") if p.strip().startswith("hatch_sess=")), "")
+        if hatch and hatch not in seen:
+            seen.add(hatch); out.append(c)
+    return out
+
+
+# ------------------------------------------------------------------- gateway
+class Gateway:
+    def __init__(self, account):
+        rq, WebSocket, NoiseConnection, Keypair, msg = deps()
+        self.rq, self.msg = rq, msg
+        cookies = load_cookies(account)
+        r = rq.get("https://muse.ai/api/session", headers=headers(cookies),
+                   impersonate="chrome", timeout=20)
+        if r.status_code != 200:
+            raise RuntimeError(f"api/session -> {r.status_code} (login expired? Ctrl+L again)")
+        info = r.json()
+        if "vm_id" not in info:
+            raise RuntimeError("your Muse VM is unavailable/restarting — retry in a moment")
+        self.vm_id = info["vm_id"]
+        r = rq.post("https://muse.ai/api/auth/check", headers=headers(cookies),
+                    data=b"", impersonate="chrome", timeout=20)
+        if r.status_code != 200:
+            raise RuntimeError(f"auth/check -> {r.status_code} (login expired? Ctrl+L again)")
+        access = r.json()["access_token"]
+        r = rq.post("https://muse.ai/api/hatch/token", headers=headers(cookies, access),
+                    json={"vmAddress": f"wss://{self.vm_id}.metaaivm.com/", "vmName": self.vm_id},
+                    impersonate="chrome", timeout=20)
+        if r.status_code != 200:
+            raise RuntimeError(f"hatch/token -> {r.status_code}")
+        token = r.json()["token"]
+        url = (f"wss://hatch.metaaivm.com/v1/noise?vm_id={self.vm_id}"
+               f"&auth_token={urllib.parse.quote(token)}&app_id=hatch-web")
+        self.ws = self._connect_ws(WebSocket, url, cookies, access)
+        noise = NoiseConnection.from_name(b"Noise_XX_25519_AESGCM_SHA256")
+        noise.set_as_initiator()
+        noise.set_keypair_from_private_bytes(Keypair.STATIC, os.urandom(32))
+        noise.start_handshake()
+        self.ws.send_bytes(bytes(noise.write_message(b"")), timeout=20)
+        m2, _ = self.ws.recv(timeout=20)
+        noise.read_message(bytes(m2))
+        self.ws.send_bytes(bytes(noise.write_message(b"")), timeout=20)
+        self.noise, self.stream, self.chunks = noise, 1, {}
+        self.lock = threading.Lock()
+
+    def _connect_ws(self, WebSocket, url, cookies, access):
+        for delay in (2, 3, None):
+            status = {}
+            def header(line):
+                m = re.match(rb"HTTP/\S+ (\d{3})", line)
+                if m:
+                    status["code"] = int(m[1])
+                return len(line)
+            try:
+                from curl_cffi import CurlOpt
+                ws = WebSocket()
+                ws.connect(url, impersonate="chrome", timeout=20, verify=True,
+                           curl_options={CurlOpt.HEADERFUNCTION: header})
+                return ws
+            except Exception:
+                if status.get("code") in (502, 503, 504) and delay is not None:
+                    self.rq.post("https://muse.ai/api/hatch/vm/wake",
+                                 headers=headers(cookies, access),
+                                 json={"vm_id": self.vm_id, "retry_count": 0},
+                                 impersonate="chrome", timeout=15)
+                    time.sleep(delay); continue
+                raise RuntimeError(f"gateway websocket refused (HTTP {status.get('code', '?')})")
+
+    def call(self, method, body=None, query=None, timeout=30):
+        with self.lock:
+            return self._call(method, body, query, timeout)
+
+    def _call(self, method, body, query, timeout):
+        route = ROUTES[method]
+        path = route["path"]
+        params = body or {}
+        for k, v in params.items():
+            path = path.replace("{*" + k + "}", urllib.parse.quote(str(v).lstrip("/"), safe="/"))
+            path = path.replace("{" + k + "}", urllib.parse.quote(str(v), safe=""))
+        if route["http"] == "GET" and isinstance(body, dict):
+            query = {**body, **(query or {})}; body = None
+        if query:
+            qs = urllib.parse.urlencode({k: v for k, v in query.items() if v is not None}, doseq=True)
+            if qs:
+                path += ("&" if "?" in path else "?") + qs
+        raw = b"" if body is None or route.get("requestBody") == "empty" else json.dumps(body).encode()
+        ApplicationRequest = self.msg("hatch.noise.ApplicationRequest")
+        ServiceFrame = self.msg("hatch.noise.ServiceFrame")
+        req = ApplicationRequest(verb=route["http"], path=path, body=raw, end_body=True)
+        h = req.headers.add(); h.key = "x-request-id"; h.value = str(uuid.uuid4())
+        if raw:
+            h = req.headers.add(); h.key = "content-type"; h.value = "application/json"
+        frame = ServiceFrame(stream_id=self.stream); frame.request.CopyFrom(req)
+        sid, self.stream = self.stream, self.stream + 1
+        ServiceRequest = self.msg("hatch.noise.ServiceRequest")
+        NoiseTransportFrame = self.msg("ingress_rev_proxy.NoiseTransportFrame")
+        outer = ServiceRequest(service=SERVICE_IDS.get(route.get("service", "daemon"), 0),
+                               payload=frame.SerializeToString())
+        chunk_id = struct.unpack("<q", os.urandom(8))[0]
+        ntf = NoiseTransportFrame(chunk_id=chunk_id, chunk_index=0, total_chunks=1,
+                                  payload=outer.SerializeToString())
+        self.ws.send_bytes(bytes(self.noise.encrypt(ntf.SerializeToString())))
+        deadline = time.monotonic() + timeout
+        status, chunks, err = None, [], []
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"{method} timed out")
+            sf = self._read_frame(remaining)
+            if sf.stream_id != sid:
+                continue
+            if sf.HasField("response"):
+                status = sf.response.status
+                data = bytes(sf.response.body)
+                (chunks if 200 <= status < 300 else err).append(data)
+                if sf.response.end_body:
+                    break
+            elif sf.HasField("body_chunk"):
+                data = bytes(sf.body_chunk.data)
+                (chunks if status and 200 <= status < 300 else err).append(data)
+                if sf.body_chunk.end_body:
+                    break
+            elif sf.HasField("reset"):
+                raise RuntimeError(f"{method} reset: {sf.reset.reason}")
+        if status is None or not (200 <= status < 300):
+            raise RuntimeError(f"{method} -> {status}: {b''.join(err)[:300]!r}")
+        data = b"".join(chunks)
+        if not data:
+            return {}
+        value = json.loads(data)
+        if isinstance(value, dict):
+            if value.get("ok") is False:
+                raise RuntimeError(f"{method}: {value.get('error', value)}")
+            if "result" in value:
+                return value["result"]
+        return value
+
+    def _read_frame(self, timeout):
+        while True:
+            data, _ = self.ws.recv(timeout=timeout)
+            pt = bytes(self.noise.decrypt(bytes(data)))
+            NoiseTransportFrame = self.msg("ingress_rev_proxy.NoiseTransportFrame")
+            ntf = NoiseTransportFrame(); ntf.ParseFromString(pt)
+            payload, total = bytes(ntf.payload), ntf.total_chunks or 1
+            if total == 1:
+                break
+            parts = self.chunks.setdefault(ntf.chunk_id, {})
+            parts[ntf.chunk_index] = payload
+            if all(i in parts for i in range(total)):
+                payload = b"".join(parts[i] for i in range(total))
+                del self.chunks[ntf.chunk_id]
+                break
+        ServiceResponse = self.msg("hatch.noise.ServiceResponse")
+        ServiceFrame = self.msg("hatch.noise.ServiceFrame")
+        sr = ServiceResponse(); sr.ParseFromString(payload)
+        sf = ServiceFrame(); sf.ParseFromString(sr.payload)
+        return sf
+
+
+GATEWAYS = {}
+
+
+def gateway(account):
+    if account not in GATEWAYS:
+        GATEWAYS[account] = Gateway(account)
+    return GATEWAYS[account]
+
+
+def history_events(gw, thread, limit):
+    body = {"limit": limit}
+    if thread:
+        body["session_id"] = thread
+    value = gw.call("chat.history", body)
+    return value.get("chat_events") or value.get("events") or []
+
+
+def event_text(e):
+    return (e.get("payload", {}).get("display_text") or e.get("display_text")
+            or e.get("payload", {}).get("text") or e.get("text") or "")
+
+
+def is_reply(e, baseline):
+    if e.get("seq", 0) <= baseline:
+        return False
+    role = e.get("payload", {}).get("role") or e.get("event_name", "")
+    if "assistant" not in str(role):
+        return False
+    reply_to = e.get("reply_to_message_id") or e.get("payload", {}).get("reply_to_message_id")
+    return not reply_to or reply_to != e.get("id")
+
+
+def send(account, text, thread, wait):
+    gw = gateway(account)
+    baseline = max([e.get("seq", 0) for e in history_events(gw, thread, 1)] or [0])
+    node_file = cookie_path(account).parent / "muse-node-id.txt"
+    if not node_file.exists():
+        node_file.parent.mkdir(parents=True, exist_ok=True)
+        node_file.write_text(str(uuid.uuid4()))
+    body = {"items": [{"type": "text", "text": text}],
+            "node_id": node_file.read_text().strip(), "capabilities": {}}
+    if thread:
+        body["session_id"] = thread
+    gw.call("chat.stream", body)
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        time.sleep(1)
+        for e in sorted(history_events(gw, thread, 10), key=lambda x: x.get("seq", 0)):
+            if is_reply(e, baseline) and event_text(e):
+                return {"reply": event_text(e), "seq": e.get("seq")}
+    return {"reply": None, "note": f"no reply within {wait}s (message was sent)"}
+
+
+def handle(req):
+    cmd, account = req["cmd"], req.get("account", "muse-office")
+    if cmd == "candidates":
+        return [{k: v for k, v in c.items() if k != "cookies"} | {"index": i}
+                for i, c in enumerate(candidates())]
+    if cmd == "use_candidate":
+        c = candidates()[req["index"]]
+        save_cookies(account, c["cookies"])
+        GATEWAYS.pop(account, None)
+        gw = gateway(account)
+        sessions = gw.call("sessions.list").get("sessions", [])
+        return {"vm_id": gw.vm_id, "sessions": len(sessions),
+                "source": f"{c['browser']} · {c['profile']}"}
+    if cmd == "status":
+        gw = gateway(account)
+        return {"account": account, "vm_id": gw.vm_id,
+                "sessions": gw.call("sessions.list").get("sessions", [])}
+    if cmd == "call":
+        return gateway(account).call(req["method"], req.get("body"), req.get("query"))
+    if cmd == "threads":
+        sessions = gateway(account).call("sessions.list").get("sessions", [])
+        return [{"id": s.get("session_id"), "title": s.get("title") or "(untitled)",
+                 "pinned": bool(s.get("pinned"))} for s in sessions if not s.get("archived")]
+    if cmd == "history":
+        events = history_events(gateway(account), req.get("thread"), req.get("limit", 30))
+        return [{"role": str(e.get("payload", {}).get("role") or e.get("event_name", "assistant")).replace("message.", ""),
+                 "text": event_text(e)} for e in events if event_text(e)]
+    if cmd == "send":
+        return send(account, req["text"], req.get("thread"), req.get("wait", 180))
+    if cmd == "new_session":
+        gw = gateway(account)
+        res = gw.call("session.start", {"method": "/api/session/start",
+                                        "params": {"origin": "fresh", "lifecycle": "persistent"}})
+        sid = res.get("session_id") or res.get("id") or ""
+        if req.get("title") and sid:
+            gw.call("session.rename", {"session_id": sid, "title": req["title"]})
+        return {"session_id": sid}
+    raise RuntimeError(f"unknown cmd {cmd}")
+
+
+def main():
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        req = json.loads(line)
+        try:
+            result = {"id": req.get("id"), "ok": True, "result": handle(req)}
+        except Exception as e:
+            GATEWAYS.pop(req.get("account", "muse-office"), None)
+            result = {"id": req.get("id"), "ok": False, "error": str(e)}
+        sys.stdout.write(json.dumps(result) + "\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
