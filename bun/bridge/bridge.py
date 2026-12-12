@@ -423,8 +423,116 @@ def send(account, text, thread, wait):
     return {"reply": None, "note": f"no reply within {wait}s (message was sent)"}
 
 
+def gemini_candidates():
+    """Browser profiles with a Google session (for Gemini web)."""
+    out = []
+    for c in firefox_candidates():
+        pass
+    # Reuse chromium scan but for google.com cookies: piggyback on the
+    # muse candidate machinery by scanning profiles for __Secure-1PSID.
+    import subprocess
+    if sys.platform == "darwin":
+        base = Path.home() / "Library/Application Support"
+        browsers = [("brave", "BraveSoftware/Brave-Browser", "Brave Safe Storage"),
+                    ("chrome", "Google/Chrome", "Chrome Safe Storage"),
+                    ("arc", "Arc/User Data", "Arc Safe Storage"),
+                    ("edge", "Microsoft Edge", "Microsoft Edge Safe Storage")]
+        now_us = int((time.time() + 11_644_473_600) * 1_000_000)
+        for name, rel, item in browsers:
+            root = base / rel
+            if not root.is_dir():
+                continue
+            profile_names = {}
+            try:
+                state = json.loads((root / "Local State").read_text())
+                for dirname, info in state.get("profile", {}).get("info_cache", {}).items():
+                    if info.get("name"):
+                        profile_names[dirname] = info["name"]
+            except Exception:
+                pass
+            for profile in sorted(p for p in root.iterdir() if p.is_dir()):
+                db = next((profile / r for r in ("Network/Cookies", "Cookies") if (profile / r).exists()), None)
+                if not db:
+                    continue
+                try:
+                    tmp = _copy_db(db)
+                    conn = sqlite3.connect(tmp)
+                    rows = conn.execute(
+                        "SELECT host_key,name,encrypted_value,expires_utc FROM cookies WHERE host_key LIKE '%google.com'").fetchall()
+                    conn.close(); os.unlink(tmp)
+                except Exception:
+                    continue
+                rows = [r for r in rows if r[3] == 0 or r[3] > now_us]
+                if not any(r[1] == "__Secure-1PSID" for r in rows):
+                    continue
+                pw = subprocess.run(["security", "find-generic-password", "-s", item, "-w"],
+                                    capture_output=True, text=True, timeout=15)
+                if pw.returncode != 0 or not pw.stdout.strip():
+                    continue
+                key = hashlib.pbkdf2_hmac("sha1", pw.stdout.strip().encode(), b"saltysalt", 1003, 16)
+                parts = []
+                for host, cname, encrypted, _ in rows:
+                    value = _decrypt_chromium(encrypted, key, host)
+                    if value:
+                        parts.append(f"{cname}={value}")
+                if any(p.startswith("__Secure-1PSID=") for p in parts):
+                    display = profile_names.get(profile.name)
+                    label = f"{display} ({profile.name})" if display else profile.name
+                    out.append({"browser": name, "profile": label,
+                                "cookies": "; ".join(parts), "expiry_ms": 0})
+    return out
+
+
+def gemini_send(account, text):
+    """Gemini web chat using the extracted Google session cookies."""
+    rq, *_ = deps()
+    cookie_file = ORIGZ_HOME / "accounts" / account / "gemini-cookies.txt"
+    if not cookie_file.exists():
+        raise RuntimeError(f"no Gemini login for {account} — Ctrl+L and pick a Brave/Chrome profile")
+    cookies = cookie_file.read_text().strip()
+    h = {"User-Agent": UA, "Cookie": cookies, "Referer": "https://gemini.google.com/"}
+    r = rq.get("https://gemini.google.com/app", headers=h, impersonate="chrome", timeout=20)
+    if r.status_code != 200:
+        raise RuntimeError(f"gemini.google.com -> {r.status_code} (session expired? Ctrl+L again)")
+    m = re.search(r'"SNlM0e":"([^"]+)"', r.text)
+    if not m:
+        raise RuntimeError("Gemini token (SNlM0e) not found — profile may not be signed in to Google")
+    at = m.group(1)
+    payload = json.dumps([None, json.dumps([[text], None, None])])
+    r = rq.post(
+        "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate",
+        headers={**h, "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"},
+        data={"at": at, "f.req": payload}, impersonate="chrome", timeout=120)
+    if r.status_code != 200:
+        raise RuntimeError(f"Gemini StreamGenerate -> {r.status_code}")
+    # Response: )]}' then length-prefixed JSON frames; longest text wins.
+    best = ""
+    for frame in re.findall(r'\[\["wrb\.fr".*?\]\]', r.text, re.S):
+        try:
+            inner = json.loads(json.loads(frame)[0][2])
+            candidate = inner[4][0][1][0]
+            if len(candidate) > len(best):
+                best = candidate
+        except Exception:
+            continue
+    if not best:
+        raise RuntimeError("Gemini reply could not be parsed")
+    return {"reply": best}
+
+
 def handle(req):
     cmd, account = req["cmd"], req.get("account", "muse-office")
+    if cmd == "gemini_candidates":
+        return [{k: v for k, v in c.items() if k != "cookies"} | {"index": i}
+                for i, c in enumerate(gemini_candidates())]
+    if cmd == "gemini_use_candidate":
+        c = gemini_candidates()[req["index"]]
+        path = ORIGZ_HOME / "accounts" / account / "gemini-cookies.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(c["cookies"]); os.chmod(path, 0o600)
+        return {"source": f"{c['browser']} · {c['profile']}"}
+    if cmd == "gemini_send":
+        return gemini_send(account, req["text"])
     if cmd == "candidates":
         return [{k: v for k, v in c.items() if k != "cookies"} | {"index": i}
                 for i, c in enumerate(candidates())]

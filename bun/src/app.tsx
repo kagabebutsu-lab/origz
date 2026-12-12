@@ -43,6 +43,8 @@ export function App() {
   const [view, setView] = useState<View>("Chat");
   const [accountPicker, setAccountPicker] = useState(false);
   const [accountSel, setAccountSel] = useState(0);
+  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const [editing, setEditing] = useState<string | null>(null);
   const [msgs, setMsgs] = useState<Msg[]>([{
     role: "origz",
     text: hasLogin(cfg.default)
@@ -109,7 +111,9 @@ export function App() {
   }, [account, run]);
 
   const login = useCallback(() => run("scanning browser profiles", async b => {
-    const candidates: Candidate[] = await b.call({ cmd: "candidates", account });
+    const isGemini = cfg.accounts.find(a => a.name === account)?.provider === "gemini-browser";
+    const candidates: Candidate[] = await b.call(
+      { cmd: isGemini ? "gemini_candidates" : "candidates", account });
     if (!candidates.length) {
       setMsgs(m => [...m, { role: "origz", text: "Nggak ada login muse.ai di profil browser mana pun. Login dulu di muse.ai (Firefox/Chrome/Brave/Arc/Edge), lalu Ctrl+L lagi." }]);
       setStatus("no browser login found");
@@ -122,7 +126,14 @@ export function App() {
   const useCandidate = useCallback((c: Candidate) => {
     setPicker(null);
     run(`login dari ${c.browser} · ${c.profile}`, async b => {
-      const res = await b.call({ cmd: "use_candidate", account, index: c.index });
+      const isGemini = cfg.accounts.find(a => a.name === account)?.provider === "gemini-browser";
+      const res = await b.call(
+        { cmd: isGemini ? "gemini_use_candidate" : "use_candidate", account, index: c.index });
+      if (isGemini) {
+        setMsgs(m => [...m, { role: "origz", text: `Gemini login OK dari ${res.source}. Chat siap.` }]);
+        setStatus("login OK");
+        return;
+      }
       setMsgs(m => [...m, { role: "origz", text: `Login OK dari ${res.source} — vm ${res.vm_id}, ${res.sessions} sessions. Chat siap.` }]);
       setStatus("login OK");
       setThreads(await b.call({ cmd: "threads", account }));
@@ -130,6 +141,20 @@ export function App() {
   }, [account, run]);
 
   const send = useCallback((text: string) => {
+    if (editing) {
+      const newName = text.trim().split(/\s+/)[0];
+      if (newName && newName !== editing) {
+        const next = {
+          default: cfg.default === editing ? newName : cfg.default,
+          accounts: cfg.accounts.map(a => a.name === editing ? { ...a, name: newName } : a),
+        };
+        setCfg(next); saveConfig(next);
+        if (account === editing) setAccount(newName);
+        setStatus(`renamed ${editing} → ${newName}`);
+      }
+      setEditing(null);
+      return;
+    }
     const cmd = text.trim();
     if (cmd.startsWith("/")) {
       const [name, ...rest] = cmd.slice(1).split(/\s+/);
@@ -156,6 +181,20 @@ export function App() {
         } else setStatus(`no account ${rest[0]} — /add muse ${rest[0]}`);
         return;
       }
+      if (name === "remove" && rest[0]) {
+        const next = { ...cfg, accounts: cfg.accounts.filter(a => a.name !== rest[0]) };
+        setCfg(next); saveConfig(next);
+        setStatus(`removed ${rest[0]}`);
+        return;
+      }
+      if (name === "rename" && rest.length === 2) {
+        const next = { ...cfg, accounts: cfg.accounts.map(a => a.name === rest[0] ? { ...a, name: rest[1] } : a) };
+        setCfg(next); saveConfig(next);
+        if (account === rest[0]) setAccount(rest[1]);
+        setStatus(`renamed ${rest[0]} → ${rest[1]}`);
+        return;
+      }
+      if (name === "clear") { setMsgs([]); return; }
       if (name === "pool") {
         if (rest[0] === "strategy" && ["round-robin", "least-used", "failover"].includes(rest[1])) {
           const state = loadPool();
@@ -174,6 +213,14 @@ export function App() {
     }
     setMsgs(m => [...m, { role: "you", text }]);
     const provider = cfg.accounts.find(a => a.name === account)?.provider ?? "muse";
+    if (provider === "gemini-browser") {
+      run(`${account} (Gemini) lagi mikir`, async b => {
+        const res = await b.call({ cmd: "gemini_send", account, text }, 150_000);
+        setMsgs(m => [...m, { role: account, text: res.reply }]);
+        setStatus("selesai");
+      });
+      return;
+    }
     if ((POOL_PROVIDERS as readonly string[]).includes(provider)) {
       setBusy(`${provider} pool lagi mikir`); busySince.current = Date.now();
       poolSend(provider, text)
@@ -195,7 +242,7 @@ export function App() {
       setMsgs(m => [...m, { role: account, text: res.reply ?? res.note ?? "(no reply)" }]);
       setStatus("selesai");
     });
-  }, [account, activeThread, cfg, loadThreads, login, openPanel, run]);
+  }, [account, activeThread, cfg, editing, loadThreads, login, openPanel, run]);
 
   useEffect(() => {
     const t = setInterval(() => setTick(x => x + 1), 500);
@@ -222,6 +269,26 @@ export function App() {
       if (key.name === "escape" || key.name === "q") setAccountPicker(false);
       else if (key.name === "down" || key.name === "j") setAccountSel(s => Math.min(s + 1, cfg.accounts.length - 1));
       else if (key.name === "up" || key.name === "k") setAccountSel(s => Math.max(s - 1, 0));
+      else if (key.name === "d" && cfg.accounts[accountSel]) {
+        const target = cfg.accounts[accountSel];
+        if (confirmRemove === target.name) {
+          const next = { ...cfg, accounts: cfg.accounts.filter(a => a.name !== target.name) };
+          if (next.default === target.name) next.default = next.accounts[0]?.name ?? "muse-office";
+          setCfg(next); saveConfig(next);
+          if (account === target.name && next.accounts[0]) setAccount(next.accounts[0].name);
+          setConfirmRemove(null);
+          setStatus(`removed ${target.name}`);
+        } else {
+          setConfirmRemove(target.name);
+          setStatus(`press d again to remove ${target.name}`);
+        }
+      }
+      else if (key.name === "e" && cfg.accounts[accountSel]) {
+        setEditing(cfg.accounts[accountSel].name);
+        setInput(cfg.accounts[accountSel].name);
+        setAccountPicker(false);
+        setStatus("edit name, Enter save · Esc cancel");
+      }
       else if (key.name === "return" && cfg.accounts[accountSel]) {
         const next = cfg.accounts[accountSel];
         setAccount(next.name); setActiveThread(null); setThreads([]); setView("Chat");
@@ -245,6 +312,14 @@ export function App() {
     if (key.name === "f1") return setHelp(true);
     if (key.meta && /^[1-7]$/.test(key.name)) { const v = viewsFor(account)[Number(key.name) - 1]; if (v) openPanel(v); return; }
     if (key.ctrl && key.name === "n") return send("/new");
+    if (key.ctrl && key.name === "y") {
+      const last = [...msgs].reverse().find(m => m.role !== "you");
+      if (last) {
+        process.stdout.write(`\x1b]52;c;${Buffer.from(last.text).toString("base64")}\x07`);
+        setStatus("copied last reply");
+      }
+      return;
+    }
     if (key.ctrl && key.name === "b") { setSidebarFocus(f => !f); return; }
     if (key.name === "tab") {
       setView("Chat");
@@ -317,9 +392,16 @@ export function App() {
                 ))}
                 {busy && <text fg={T.yellow}>◐ {busy}… {elapsed}s</text>}
               </scrollbox>
-              <box height={3} border borderColor={sidebarFocus ? T.border : T.accent} backgroundColor={T.panel} paddingX={1}>
-                <input value={input} onInput={setInput} focused={!sidebarFocus && !picker && !help}
-                       placeholder="Ketik prompt… Enter kirim · /help · Ctrl+L login"
+              <box height={Math.min(8, 2 + input.split("\n").length)} border borderColor={sidebarFocus ? T.border : T.accent} backgroundColor={T.panel} paddingX={1}>
+                <textarea value={input} onContentChange={(c: any) => setInput(c?.plainText ?? String(c ?? ""))}
+                       focused={!sidebarFocus && !picker && !help && !accountPicker}
+                       placeholder="Ketik prompt… Enter kirim · Shift+Enter baris baru · /help · Ctrl+L login · Ctrl+A akun"
+                       keyBindings={[
+                         { name: "return", action: "submit" },
+                         { name: "return", shift: true, action: "newline" },
+                         { name: "return", meta: true, action: "newline" },
+                         { name: "j", ctrl: true, action: "newline" },
+                       ]}
                        onSubmit={() => { if (input.trim()) { send(input); setInput(""); } }} />
               </box>
             </>
