@@ -2,46 +2,65 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to upload assets to"
+        required: true
+        default: "v0.1.0"
 permissions:
   contents: write
 jobs:
-  plan:
-    runs-on: ubuntu-latest
-    outputs:
-      val: ${{ steps.plan.outputs.val }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install cargo-dist
-        run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/latest/download/cargo-dist-installer.sh | sh
-      - id: plan
-        run: echo "val=$(dist plan --output-format=json)" >> "$GITHUB_OUTPUT"
   build:
-    needs: plan
     strategy:
+      fail-fast: false
       matrix:
-        include: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix.include }}
+        include:
+          - target: x86_64-apple-darwin
+            runner: macos-13
+          - target: aarch64-apple-darwin
+            runner: macos-14
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install cargo-dist
-        run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/latest/download/cargo-dist-installer.sh | sh
-      - run: dist build --artifacts=global --target=${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
         with:
-          name: artifacts-${{ matrix.target }}
-          path: target/distrib/*
-  host:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: true
-      - name: Install cargo-dist
-        run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/latest/download/cargo-dist-installer.sh | sh
-      - run: dist host --steps=create --steps=upload --steps=release
+          targets: ${{ matrix.target }}
+      - name: Build
+        shell: bash
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          set -eu
+          target="${{ matrix.target }}"
+          mkdir -p dist
+          if [[ "$target" == *windows* ]]; then
+            cp "target/$target/release/origz.exe" dist/
+            (cd dist && 7z a "origz-$target.zip" origz.exe >/dev/null)
+            asset="origz-$target.zip"
+          else
+            cp "target/$target/release/origz" dist/
+            tar -czf "dist/origz-$target.tar.gz" -C dist origz
+            asset="origz-$target.tar.gz"
+          fi
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$asset" > "$asset.sha256"
+          else
+            shasum -a 256 "$asset" > "$asset.sha256"
+          fi
+          ls -lh
+      - name: Upload to release
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ inputs.tag || github.ref_name }}"
+          gh release upload "$tag" dist/origz-* --clobber
