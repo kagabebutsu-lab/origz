@@ -141,7 +141,7 @@ def chromium_candidates():
                 continue
             import subprocess
             pw = subprocess.run(["security", "find-generic-password", "-s", item, "-w"],
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, timeout=15)
             if pw.returncode != 0 or not pw.stdout.strip():
                 continue
             key = hashlib.pbkdf2_hmac("sha1", pw.stdout.strip().encode(), b"saltysalt", 1003, 16)

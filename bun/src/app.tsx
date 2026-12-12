@@ -145,7 +145,7 @@ export function App() {
     }
     setMsgs(m => [...m, { role: "you", text }]);
     run(`${account} lagi mikir`, async b => {
-      const res = await b.call({ cmd: "send", account, text, thread: activeThread, wait: 300 });
+      const res = await b.call({ cmd: "send", account, text, thread: activeThread, wait: 300 }, 330_000);
       setMsgs(m => [...m, { role: account, text: res.reply ?? res.note ?? "(no reply)" }]);
       setStatus("selesai");
     });
@@ -153,8 +153,8 @@ export function App() {
 
   useEffect(() => {
     const t = setInterval(() => setTick(x => x + 1), 500);
-    if (hasLogin(account)) loadThreads();
-    else setStatus("Ctrl+L buat login");
+    // Never block boot on the network: UI is usable immediately.
+    setStatus(hasLogin(account) ? "ready — Tab load chats · Ctrl+L ganti profil" : "Ctrl+L buat login");
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -172,6 +172,7 @@ export function App() {
       return;
     }
     if (help) { setHelp(false); return; }
+    if (key.name === "escape" && busy) { setBusy(null); setStatus("cancelled"); return; }
     if ((key.ctrl && key.name === "l") || key.sequence === "\x0c") return login();
     if (key.ctrl && key.name === "c") {
       if (input) setInput("");

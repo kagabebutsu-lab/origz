@@ -43,17 +43,21 @@ function pythonBin(): string {
 }
 
 /** Install bridge deps once (curl_cffi/noise/protobuf/pycryptodome). */
+async function runAsync(cmd: string[]): Promise<number> {
+  const proc = Bun.spawn(cmd, { stdout: "ignore", stderr: "ignore" });
+  return proc.exited;
+}
+
 export async function ensureBridgeDeps(onStatus: (s: string) => void): Promise<void> {
   const py = pythonBin();
-  const check = Bun.spawnSync([py, "-c", "import curl_cffi, noise, google.protobuf, Crypto"]);
-  if (check.exitCode === 0) return;
-  onStatus("installing transport deps (one time)…");
-  const venv = Bun.spawnSync(["python3", "-m", "venv", VENV]);
-  if (venv.exitCode !== 0) throw new Error("python3 -m venv failed; install Python 3.10+");
+  if (await runAsync([py, "-c", "import curl_cffi, noise, google.protobuf, Crypto"]) === 0) return;
+  onStatus("installing transport deps (one time, UI stays responsive)…");
+  if (await runAsync(["python3", "-m", "venv", VENV]) !== 0)
+    throw new Error("python3 -m venv failed; install Python 3.10+");
   const pip = join(VENV, process.platform === "win32" ? "Scripts/pip.exe" : "bin/pip");
-  const install = Bun.spawnSync([pip, "install", "-q",
-    "curl_cffi>=0.17", "noiseprotocol>=0.3.1", "protobuf>=7.36.2", "pycryptodome"]);
-  if (install.exitCode !== 0) throw new Error("pip install of bridge deps failed");
+  if (await runAsync([pip, "install", "-q",
+    "curl_cffi>=0.17", "noiseprotocol>=0.3.1", "protobuf>=7.36.2", "pycryptodome"]) !== 0)
+    throw new Error("pip install of bridge deps failed");
 }
 
 export class Bridge {
@@ -82,10 +86,17 @@ export class Bridge {
     });
   }
 
-  call<T = any>(req: Record<string, unknown>): Promise<T> {
+  call<T = any>(req: Record<string, unknown>, timeoutMs = 45_000): Promise<T> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`${req.cmd} timed out after ${timeoutMs / 1000}s — press Esc and retry`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: v => { clearTimeout(timer); resolve(v); },
+        reject: e => { clearTimeout(timer); reject(e); },
+      });
       this.proc.stdin!.write(JSON.stringify({ id, ...req }) + "\n");
     });
   }
