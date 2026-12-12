@@ -52,12 +52,17 @@ function Prose({ text }: { text: string }) {
 
 function Inline({ text }: { text: string }) {
   const spans: React.ReactNode[] = [];
-  const re = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
+  const re = /(\[[^\]]+\]\(https?:\/\/[^)]+\)|https?:\/\/[^\s)]+|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
   let last = 0, m: RegExpExecArray | null, k = 0;
   while ((m = re.exec(text))) {
     if (m.index > last) spans.push(<span key={k++}>{text.slice(last, m.index)}</span>);
     const tok = m[0];
-    if (tok.startsWith("`"))
+    const link = tok.match(/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/);
+    if (link)
+      spans.push(<span key={k++} fg="#7dd3fc">{`\x1b]8;;${link[2]}\x07${link[1]}\x1b]8;;\x07`}</span>);
+    else if (/^https?:\/\//.test(tok))
+      spans.push(<span key={k++} fg="#7dd3fc">{`\x1b]8;;${tok}\x07${tok}\x1b]8;;\x07`}</span>);
+    else if (tok.startsWith("`"))
       spans.push(<span key={k++} fg={T.green} bg={T.codeBg}>{tok.slice(1, -1)}</span>);
     else if (tok.startsWith("**"))
       spans.push(<span key={k++} fg={T.yellow}><b>{tok.slice(2, -2)}</b></span>);

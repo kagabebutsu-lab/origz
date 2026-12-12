@@ -61,6 +61,7 @@ export async function ensureBridgeDeps(onStatus: (s: string) => void): Promise<v
 }
 
 export class Bridge {
+  onProgress: ((step: string) => void) | null = null;
   private proc: ChildProcess;
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
@@ -77,6 +78,7 @@ export class Bridge {
         this.buffer = this.buffer.slice(idx + 1);
         if (!line.trim()) continue;
         const msg = JSON.parse(line);
+        if (msg.event === "progress") { this.onProgress?.(msg.step); continue; }
         const waiter = this.pending.get(msg.id);
         if (!waiter) continue;
         this.pending.delete(msg.id);

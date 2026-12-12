@@ -402,8 +402,15 @@ def is_reply(e, baseline):
     return not reply_to or reply_to != e.get("id")
 
 
+def progress(step):
+    sys.stdout.write(json.dumps({"event": "progress", "step": step}) + "\n")
+    sys.stdout.flush()
+
+
 def send(account, text, thread, wait):
+    progress("connecting to your Muse VM")
     gw = gateway(account)
+    progress("connected, sending message")
     baseline = max([e.get("seq", 0) for e in history_events(gw, thread, 1)] or [0])
     node_file = cookie_path(account).parent / "muse-node-id.txt"
     if not node_file.exists():
@@ -414,10 +421,21 @@ def send(account, text, thread, wait):
     if thread:
         body["session_id"] = thread
     gw.call("chat.stream", body)
+    progress("message sent, Muse is working")
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         time.sleep(1)
-        for e in sorted(history_events(gw, thread, 10), key=lambda x: x.get("seq", 0)):
+        events = history_events(gw, thread, 10)
+        for e in events:
+            name = str(e.get("event_name", ""))
+            if name and "message" not in name:
+                progress(name.replace(".", " · ").replace("_", " "))
+            payload = e.get("payload", {})
+            if payload.get("tool") or payload.get("tool_name"):
+                progress(f"using tool: {payload.get('tool') or payload.get('tool_name')}")
+            if "approval" in name or payload.get("approval_id"):
+                progress("waiting for your approval — check the Muse app or press F2")
+        for e in sorted(events, key=lambda x: x.get("seq", 0)):
             if is_reply(e, baseline) and event_text(e):
                 return {"reply": event_text(e), "seq": e.get("seq")}
     return {"reply": None, "note": f"no reply within {wait}s (message was sent)"}

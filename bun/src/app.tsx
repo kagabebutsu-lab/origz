@@ -23,7 +23,7 @@ interface Msg { role: string; text: string }
 interface Thread { id: string; title: string; pinned: boolean }
 interface Candidate { index: number; browser: string; profile: string; expiry_ms: number }
 
-interface PanelItem { title: string; meta: string; body: string }
+interface PanelItem { title: string; meta: string; body: string; id?: string }
 
 function pick(obj: any, keys: string[]): string {
   for (const k of keys) {
@@ -51,6 +51,7 @@ function summarize(value: any): PanelItem[] {
     const status = pick(nested, ["status", "state", "kind", "type", "source"]);
     const body = pick(nested, ["summary", "snippet", "description", "body", "text", "preview", "detail"]);
     return {
+      id: pick(nested, ["id", "unit_id", "goal_id", "card_id", "thread_id"]) || undefined,
       title: title.slice(0, 110),
       meta: [status, when ? when.slice(0, 16).replace("T", " ") : ""].filter(Boolean).join(" · "),
       body: body.slice(0, 280),
@@ -83,6 +84,9 @@ export function App() {
   const [sidebarFocus, setSidebarFocus] = useState(false);
   const [threadSel, setThreadSel] = useState(0);
   const [panelLines, setPanelLines] = useState<PanelItem[]>([]);
+  const [panelSel, setPanelSel] = useState(0);
+  const [answered, setAnswered] = useState<Set<string>>(new Set());
+  const [progressSteps, setProgressSteps] = useState<string[]>([]);
   const [picker, setPicker] = useState<Candidate[] | null>(null);
   const [pickerSel, setPickerSel] = useState(0);
   const [help, setHelp] = useState(false);
@@ -95,12 +99,14 @@ export function App() {
     if (!bridgeRef.current) {
       await ensureBridgeDeps(setStatus);
       bridgeRef.current = new Bridge();
+      bridgeRef.current.onProgress = step =>
+        setProgressSteps(prev => prev[prev.length - 1] === step ? prev : [...prev.slice(-5), step]);
     }
     return bridgeRef.current;
   }, []);
 
   const run = useCallback(async (label: string, fn: (b: Bridge) => Promise<void>) => {
-    setBusy(label); busySince.current = Date.now();
+    setBusy(label); busySince.current = Date.now(); setProgressSteps([label]);
     try { await fn(await bridge()); }
     catch (e: any) { setStatus(`error: ${e.message}`); setMsgs(m => [...m, { role: "origz", text: `error: ${e.message}` }]); }
     finally { setBusy(null); }
@@ -307,6 +313,7 @@ export function App() {
     run(`${account} is thinking`, async b => {
       const res = await b.call({ cmd: "send", account, text, thread: activeThread, wait: 300 }, 330_000);
       setMsgs(m => [...m, { role: account, text: res.reply ?? res.note ?? "(no reply)" }]);
+      setAnswered(prev => new Set(prev).add(activeThread ?? "main"));
       setStatus("done");
     });
   }, [account, activeThread, adding, cfg, editing, loadThreads, login, openPanel, run]);
@@ -405,6 +412,56 @@ export function App() {
       if (!sidebarFocus && !threads.length) loadThreads();
       return;
     }
+    if (view !== "Chat" && !picker && !accountPicker) {
+      if (key.name === "down" || key.name === "j") { setPanelSel(s => Math.min(s + 1, panelLines.length - 1)); return; }
+      if (key.name === "up" || key.name === "k") { setPanelSel(s => Math.max(s - 1, 0)); return; }
+      if (key.name === "r") { openPanel(view); return; }
+      const item = panelLines[panelSel] as any;
+      const id = item?.id;
+      if (id && key.name === "d") {
+        const methods: Record<string, string> = {
+          Feed: "feed.unit.delete", Goals: "goals.delete", Tasks: "tasks.delete", Mail: "email.messages.delete",
+        };
+        const method = methods[view];
+        if (method) run(`deleting from ${view}`, async b => {
+          await b.call({ cmd: "call", account, method, body: { id, unit_id: id, goal_id: id, task_id: id, message_id: id } });
+          openPanel(view);
+        });
+        return;
+      }
+      if (id && view === "Feed" && key.name === "l") {
+        run("reacting", async b => {
+          await b.call({ cmd: "call", account, method: "feed.unit.reaction", body: { unit_id: id, reaction: "like" } });
+          setStatus("liked");
+        });
+        return;
+      }
+      if (id && view === "Ideas" && key.name === "x") {
+        run("executing idea", async b => {
+          await b.call({ cmd: "call", account, method: "api.idea-cards.execute", body: { id, card_id: id } });
+          setStatus("idea executing — check Chat");
+        });
+        return;
+      }
+      if (id && view === "Tasks" && (key.name === "p" || key.name === "return")) {
+        run(key.name === "p" ? "pausing task" : "running task", async b => {
+          await b.call({ cmd: "call", account, method: key.name === "p" ? "tasks.pause" : "tasks.run", body: { id, task_id: id } });
+          openPanel(view);
+        });
+        return;
+      }
+      if (id && key.name === "return") {
+        const methods: Record<string, string> = {
+          Feed: "feed.unit", Goals: "goals.get", Ideas: "api.idea-cards.detail", Mail: "email.threads.get",
+        };
+        const method = methods[view];
+        if (method) run(`loading ${view} detail`, async b => {
+          const detail = await b.call({ cmd: "call", account, method, body: { id, unit_id: id, goal_id: id, card_id: id, thread_id: id } });
+          setPanelLines(summarize(detail));
+        });
+        return;
+      }
+    }
     if (sidebarFocus) {
       if (key.name === "escape") setSidebarFocus(false);
       else if (key.name === "down" || key.name === "j") setThreadSel(s => Math.min(s + 1, threads.length - 1));
@@ -442,13 +499,13 @@ export function App() {
           <box width={32} border borderColor={sidebarFocus ? T.accent : T.border} backgroundColor={T.panel}
                flexDirection="column" paddingX={1} title={sidebarFocus ? "Chats — j/k Enter" : "Chats — Tab"}>
             <box onMouseDown={() => { setActiveThread(null); setSidebarFocus(false); setStatus("main chat"); }}>
-              <text fg={T.accent}>{activeThread ? "○" : "●"} main chat</text>
+              <text fg={T.accent}>{activeThread ? "○" : "●"} main chat{answered.has("main") ? " ✓ answered" : ""}</text>
             </box>
             {threads.length === 0 && <text fg={T.muted}>Tab: load side chats</text>}
             {threads.map((t, i) => (
               <box key={t.id} onMouseDown={() => { setThreadSel(i); setSidebarFocus(true); }}>
                 <text fg={sidebarFocus && i === threadSel ? T.text : T.muted} wrapMode="none">
-                  {activeThread === t.id ? "●" : t.pinned ? "📌" : "○"} {t.title.slice(0, 26)}
+                  {activeThread === t.id ? "●" : t.pinned ? "📌" : "○"} {t.title.slice(0, 22)}{answered.has(t.id) ? " ✓" : ""}
                 </text>
               </box>
             ))}
@@ -468,7 +525,14 @@ export function App() {
                     <Markdown text={m.text} />
                   </box>
                 ))}
-                {busy && <text fg={T.yellow}>◐ {busy}… {elapsed}s</text>}
+                {busy && (
+                  <box flexDirection="column">
+                    <text fg={T.yellow}>◐ {busy}… {elapsed}s</text>
+                    {progressSteps.map((step, i) => (
+                      <text key={i} fg={T.muted}>{"  "}{i === progressSteps.length - 1 ? "▸" : "✓"} {step}</text>
+                    ))}
+                  </box>
+                )}
               </scrollbox>
               {adding && <text fg={T.yellow}>Add account · provider: {adding} (Tab to change) · type a name, Enter saves</text>}
               {editing && <text fg={T.yellow}>Rename {editing}: type the new name, Enter saves</text>}
@@ -490,9 +554,16 @@ export function App() {
             </>
           ) : (
             <scrollbox flexGrow={1} minHeight={0} border borderColor={T.border} backgroundColor={T.panel} paddingX={1} title={view}>
-              {busy && <text fg={T.yellow}>◐ {busy}… {elapsed}s</text>}
+              {busy && (
+                  <box flexDirection="column">
+                    <text fg={T.yellow}>◐ {busy}… {elapsed}s</text>
+                    {progressSteps.map((step, i) => (
+                      <text key={i} fg={T.muted}>{"  "}{i === progressSteps.length - 1 ? "▸" : "✓"} {step}</text>
+                    ))}
+                  </box>
+                )}
               {panelLines.map((item, i) => (
-                <box key={i} flexDirection="column" border borderColor={T.border} paddingX={1} marginBottom={1}>
+                <box key={i} flexDirection="column" border borderColor={i === panelSel ? T.accent : T.border} paddingX={1} marginBottom={1} onMouseDown={() => setPanelSel(i)}>
                   <text fg={T.accent} attributes={TextAttributes.BOLD} wrapMode="word">{item.title}</text>
                   {item.meta ? <text fg={T.muted}>{item.meta}</text> : null}
                   {item.body ? <Markdown text={item.body} /> : null}
