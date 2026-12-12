@@ -87,6 +87,30 @@ export function saveConfig(cfg: Config) {
   try { chmodSync(path, 0o600); } catch { /* Windows */ }
 }
 
+/** Shared account mutation + validation for TUI form, slash commands, CLI. */
+export function addAccount(cfg: Config, provider: string, name: string): Config {
+  if (!PROVIDERS.includes(provider))
+    throw new Error(`unknown provider ${provider} — valid: ${PROVIDERS.join(" ")}`);
+  if (!validAccountName(name))
+    throw new Error(`invalid account name "${name}" — letters, digits, . _ - only`);
+  if (cfg.accounts.some(a => a.name === name))
+    throw new Error(`account ${name} already exists`);
+  return { ...cfg, accounts: [...cfg.accounts, { name, provider }] };
+}
+
+export function renameAccount(cfg: Config, oldName: string, newName: string): Config {
+  if (!cfg.accounts.some(a => a.name === oldName))
+    throw new Error(`no account ${oldName}`);
+  if (!validAccountName(newName))
+    throw new Error(`invalid account name "${newName}" — letters, digits, . _ - only`);
+  if (cfg.accounts.some(a => a.name === newName && a.name !== oldName))
+    throw new Error(`account ${newName} already exists`);
+  return {
+    default: cfg.default === oldName ? newName : cfg.default,
+    accounts: cfg.accounts.map(a => a.name === oldName ? { ...a, name: newName } : a),
+  };
+}
+
 export function accountDir(name: string): string {
   if (!validAccountName(name)) throw new Error(`invalid account name "${name}"`);
   return join(ORIGZ_HOME, "accounts", name);
@@ -175,6 +199,7 @@ export async function ensureBridgeDeps(onStatus: (s: string) => void): Promise<v
 
 export class Bridge {
   onProgress: ((step: string) => void) | null = null;
+  onPartial: ((text: string) => void) | null = null;
   private proc: ChildProcess;
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
@@ -198,6 +223,7 @@ export class Bridge {
         let msg: any;
         try { msg = JSON.parse(line); } catch { continue; }
         if (msg.event === "progress") { this.onProgress?.(msg.step); continue; }
+        if (msg.event === "partial") { this.onPartial?.(msg.text); continue; }
         const waiter = this.pending.get(msg.id);
         if (!waiter) continue;
         this.pending.delete(msg.id);

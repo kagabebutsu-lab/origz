@@ -23,9 +23,12 @@ and verifies each login with a real one-word probe.
 An account is an isolated directory at `~/.origz/accounts/<name>/`.
 There is no account limit in the code.
 
-Ctrl+A manages accounts: `a` add (Tab cycles provider), `e` edit,
-`d` remove (press twice; folder moves to `~/.origz/trash`), `*` set
-default, Enter switch. Ctrl+L logs in the active account:
+Ctrl+A manages accounts from any view: `a` opens an add form inside
+the popup (Tab/←/→ picks the provider, type the name, Enter saves,
+Esc returns; validation errors stay in the form), `e` renames with the
+same form, `d` removes (press twice; folder moves to
+`~/.origz/trash`), `l` logs in the highlighted account, `*` sets
+default, Enter switches. Ctrl+L logs in the active account:
 
 - **muse / gemini-browser** — pick a browser profile (real profile
   names shown; Firefox anywhere, Chrome/Brave/Arc/Edge/Chromium on
@@ -49,7 +52,8 @@ out. Conversation context is saved per account and survives restarts.
 vendor process is killed. Usage percentages are each account's share
 of recorded pool sends, not vendor quota.
 
-Gemini web accounts fail over between each other and keep context too.
+Gemini web accounts fail over between each other, keep capped context,
+and stream replies into the chat as they arrive (Esc cancels).
 
 ## Keys
 
@@ -105,6 +109,8 @@ route. Unknown providers and invalid account names are rejected.
 
 - `origz doctor` first: it checks runtimes, browser profiles, every
   account's real login, duplicate Muse slots, and pool state.
+- Gemini web errors include the first 300 characters of Google's
+  response and save a sanitized log under `~/.origz/logs/`.
 - "no muse.ai login in any browser profile": sign in at muse.ai in
   that browser, then Ctrl+L. Each profile is a different account.
 - Two muse slots warning about the same VM: both imported the same
@@ -119,6 +125,6 @@ route. Unknown providers and invalid account names are rejected.
 
 ## Known limits
 
-No dictation/voice call, no streaming token rendering, no file upload
+No dictation/voice call, no Muse streaming token rendering, no file upload
 in chat, no model picker for Gemini web, and no Grok/DeepSeek/
 OpenRouter/Ollama providers yet. See FEATURES.md for the honest matrix.

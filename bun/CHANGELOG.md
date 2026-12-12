@@ -1,5 +1,21 @@
 # Changelog
 
+## v2.1.0 — 2026-12-13
+
+- Ctrl+A add/rename is now a form inside the account popup: works from
+  any view, provider picker visible, any letters can be typed into the
+  name, validation errors keep the form open, Ctrl+A while open no
+  longer falls into add, new account is highlighted with Enter switch /
+  `l` login. Palette lists `/add` for every provider. Shared
+  `addAccount()`/`renameAccount()` validation across form, slash
+  commands, and CLI, with unit tests.
+- Gemini web: StreamGenerate now sends the web UI's `bl`, `f.sid`,
+  `hl`, `_reqid`, `rt=c` params and `X-Same-Domain`/`Origin` headers;
+  error responses show a sanitized body excerpt and are logged to
+  `~/.origz/logs/`; cookie names are deduplicated; context prompts are
+  capped at 12k characters; replies stream as partial bubbles and Esc
+  cancels the stream.
+
 ## v2.0.0 — 2026-12-13
 
 Full audit fix release, driven by an independent test report.

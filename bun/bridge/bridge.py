@@ -11,8 +11,7 @@ import hashlib, json, os, re, shutil, sqlite3, struct, sys, tempfile, threading,
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36")
+UA = None  # curl_cffi impersonate="chrome" supplies a matching UA
 SERVICE_IDS = {"daemon": 0, "sentinel": 1, "vault": 2, "authd": 3, "ssh_access": 4, "yolk": 5}
 ROUTES = {e["method"]: e for e in json.loads((HERE / "routes.json").read_text())}
 ORIGZ_HOME = Path(os.environ.get("ORIGZ_HOME", Path.home() / ".origz"))
@@ -34,7 +33,7 @@ def deps():
 
 
 def headers(cookies, access=None):
-    h = {"User-Agent": UA, "Referer": "https://muse.ai/", "Origin": "https://muse.ai",
+    h = {"Referer": "https://muse.ai/", "Origin": "https://muse.ai",
          "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty",
          "Accept": "application/json", "Content-Type": "application/json", "Cookie": cookies}
     if access:
@@ -558,12 +557,13 @@ def _firefox_google_candidates():
                 conn.close(); os.unlink(tmp)
             except Exception:
                 continue
-            parts = []
+            jar = {}
             for name, value, expiry in rows:
                 exp_ms = expiry if expiry > 10_000_000_000 else expiry * 1000
                 if name not in GEMINI_COOKIES or not value or (0 < exp_ms < now_ms):
                     continue
-                parts.append(f"{name}={value}")
+                jar[name] = value
+            parts = [f"{k}={v}" for k, v in jar.items()]
             if any(part.startswith("__Secure-1PSID=") for part in parts):
                 display = _firefox_profile_name(root, profile.name)
                 label = f"{display} ({profile.name})" if display else profile.name
@@ -605,13 +605,14 @@ def gemini_candidates():
             key = _chromium_key(root, item)
             if not key:
                 continue
-            parts = []
+            jar = {}
             for host, cname, encrypted, _ in rows:
                 if cname not in GEMINI_COOKIES:
                     continue
                 value = _decrypt_chromium(encrypted, key, host)
                 if value:
-                    parts.append(f"{cname}={value}")
+                    jar[cname] = value
+            parts = [f"{k}={v}" for k, v in jar.items()]
             if any(part.startswith("__Secure-1PSID=") for part in parts):
                 display = profile_names.get(profile.name)
                 label = f"{display} ({profile.name})" if display else profile.name
@@ -626,22 +627,57 @@ def gemini_candidates():
     return deduped
 
 
+def parse_gemini_frame(line):
+    """One StreamGenerate line -> reply text or ''."""
+    line = line.strip()
+    if not line.startswith("[["):
+        return ""
+    try:
+        frame = json.loads(line)
+        inner = json.loads(frame[0][2])
+        candidate = inner[4][0][1][0]
+        return candidate if isinstance(candidate, str) else ""
+    except Exception:
+        return ""
+
+
+def extract_gemini_tokens(html):
+    """Tokens the web UI sends with StreamGenerate, from the /app page."""
+    def grab(key):
+        m = re.search(rf'"{key}":"([^"]+)"', html)
+        return m.group(1) if m else None
+    return {"at": grab("SNlM0e"), "bl": grab("cfb2h"), "f_sid": grab("FdrFJe")}
+
+
+def _sanitize(text):
+    text = re.sub(r"(SNlM0e|__Secure-[A-Za-z0-9_-]+|SID|HSID|SSID|APISID|SAPISID)=[^;\s\"]+",
+                  r"\1=<redacted>", text)
+    text = re.sub(r"[A-Za-z0-9_-]{80,}", "<redacted>", text)
+    return text
+
+
+def _log_gemini_error(account, status, body):
+    try:
+        import datetime
+        log_dir = ORIGZ_HOME / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = log_dir / f"gemini-{account}-{stamp}.log"
+        path.write_text(f"status: {status}\n\n{_sanitize(body)}\n")
+        os.chmod(path, 0o600)
+        return str(path)
+    except Exception:
+        return None
+
+
 def parse_gemini_reply(text):
     """StreamGenerate body: )]}' then length-prefixed JSON lines. Parse per
     line (never regex) so ']]' inside the reply cannot truncate it."""
     best = ""
     for line in text.splitlines():
-        line = line.strip()
-        if not line.startswith("[["):
-            continue
-        try:
-            frame = json.loads(line)
-            inner = json.loads(frame[0][2])
-            candidate = inner[4][0][1][0]
-            if isinstance(candidate, str) and len(candidate) > len(best):
-                best = candidate
-        except Exception:
-            continue
+        candidate = parse_gemini_frame(line)
+        if len(candidate) > len(best):
+            best = candidate
     return best
 
 
@@ -674,31 +710,69 @@ def _refresh_gemini_cookies(cookie_file, cookies, response):
 
 
 def gemini_send(account, text):
-    """Gemini web chat using the extracted Google session cookies."""
+    """Gemini web chat using the extracted Google session cookies.
+
+    Mirrors the web UI request: bl/f.sid/hl/_reqid/rt query params from
+    the /app page, X-Same-Domain + Origin headers, streamed response
+    parsed frame by frame with partial events for the TUI.
+    """
+    import random
     rq, *_ = deps()
     cookie_file = account_dir(account) / "gemini-cookies.txt"
     if not cookie_file.exists():
         raise RuntimeError(f"no Gemini login for {account} — Ctrl+L and pick a browser profile signed in to Google")
     cookies = cookie_file.read_text().strip()
-    h = {"User-Agent": UA, "Cookie": cookies, "Referer": "https://gemini.google.com/"}
+    h = {"Cookie": cookies, "Referer": "https://gemini.google.com/app",
+         "Origin": "https://gemini.google.com"}
     r = rq.get("https://gemini.google.com/app", headers=h, impersonate="chrome", timeout=20)
     if r.status_code != 200:
-        raise RuntimeError(f"gemini.google.com -> {r.status_code} (session expired? Ctrl+L again)")
-    m = re.search(r'"SNlM0e":"([^"]+)"', r.text)
-    if not m:
-        raise RuntimeError("Gemini token (SNlM0e) not found — profile may not be signed in to Google")
-    at = m.group(1)
-    payload = json.dumps([None, json.dumps([[text], None, None])])
-    r = rq.post(
-        "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate",
-        headers={**h, "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"},
-        data={"at": at, "f.req": payload}, impersonate="chrome", timeout=120)
-    if r.status_code != 200:
-        raise RuntimeError(f"Gemini StreamGenerate -> {r.status_code}")
+        log = _log_gemini_error(account, r.status_code, r.text)
+        raise RuntimeError(
+            f"gemini.google.com -> {r.status_code}: {_sanitize(r.text)[:300]}"
+            + (f" (log: {log})" if log else ""))
     _refresh_gemini_cookies(cookie_file, cookies, r)
-    best = parse_gemini_reply(r.text)
+    cookies = cookie_file.read_text().strip()
+    h["Cookie"] = cookies
+    tokens = extract_gemini_tokens(r.text)
+    if not tokens["at"]:
+        raise RuntimeError("Gemini token (SNlM0e) not found — profile may not be signed in to Google; Ctrl+L again")
+    params = {"hl": "en", "_reqid": str(random.randint(100000, 999999)), "rt": "c"}
+    if tokens["bl"]:
+        params["bl"] = tokens["bl"]
+    if tokens["f_sid"]:
+        params["f.sid"] = tokens["f_sid"]
+    payload = json.dumps([None, json.dumps([[text], None, None])])
+    url = ("https://gemini.google.com/_/BardChatUi/data/"
+           "assistant.lamda.BardFrontendService/StreamGenerate")
+    r = rq.post(url, params=params,
+                headers={**h, "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                         "X-Same-Domain": "1"},
+                data={"at": tokens["at"], "f.req": payload},
+                impersonate="chrome", timeout=120, stream=True)
+    if r.status_code != 200:
+        body = r.text
+        log = _log_gemini_error(account, r.status_code, body)
+        raise RuntimeError(
+            f"Gemini StreamGenerate -> {r.status_code}: {_sanitize(body)[:300]}"
+            + (f" (log: {log})" if log else ""))
+    _refresh_gemini_cookies(cookie_file, cookies, r)
+    best, last_emit = "", 0.0
+    try:
+        lines = r.iter_lines()
+    except Exception:
+        lines = r.text.splitlines()
+    for raw in lines:
+        line = raw.decode(errors="replace") if isinstance(raw, bytes) else str(raw)
+        candidate = parse_gemini_frame(line)
+        if len(candidate) > len(best):
+            best = candidate
+            now = time.monotonic()
+            if now - last_emit >= 0.1:
+                _emit({"event": "partial", "text": best})
+                last_emit = now
     if not best:
         raise RuntimeError("Gemini reply could not be parsed — Google may have changed the web endpoint; try Ctrl+L to refresh the session")
+    _emit({"event": "partial", "text": best})
     return {"reply": best}
 
 

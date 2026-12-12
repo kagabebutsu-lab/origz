@@ -2,7 +2,7 @@
 import { createCliRenderer } from "@opentui/core";
 import { createRoot } from "@opentui/react";
 import { App } from "./app";
-import { Bridge, PROVIDERS, ensureBridgeDeps, loadConfig, loginState, renameAccountDir, saveConfig, trashAccountDir, validAccountName } from "./bridge";
+import { Bridge, addAccount, ensureBridgeDeps, loadConfig, loginState, renameAccount, renameAccountDir, saveConfig, trashAccountDir } from "./bridge";
 import { STRATEGIES, appendContext, contextualPrompt, loadContext, loadPool, poolAccounts, poolSendAll, poolStatus, savePool, scrubEnv, usageLines } from "./pool";
 import { doctor } from "./doctor";
 
@@ -56,7 +56,7 @@ async function cli(): Promise<number> {
     else rest.push(args[i]);
   }
   const [cmd, ...tail] = rest;
-  if (cmd === "--version" || cmd === "version") { console.log("origz 2.0.0"); return 0; }
+  if (cmd === "--version" || cmd === "version") { console.log("origz 2.1.0"); return 0; }
   if (cmd === "--help" || cmd === "help") {
     console.log([
       "origz — multi-account agent CLI (muse, claude, gemini, copilot, codex, gemini-browser)",
@@ -91,15 +91,16 @@ async function cli(): Promise<number> {
   }
   if (cmd === "rename") {
     if (tail.length !== 2) { console.error("usage: origz rename <old> <new>"); return 2; }
-    if (!cfg.accounts.some(a => a.name === tail[0])) { console.error(`no account ${tail[0]}`); return 1; }
-    if (!validAccountName(tail[1])) { console.error(`invalid account name "${tail[1]}"`); return 2; }
-    if (cfg.accounts.some(a => a.name === tail[1])) { console.error(`account ${tail[1]} already exists`); return 1; }
-    renameAccountDir(tail[0], tail[1]);
-    cfg.accounts = cfg.accounts.map(a => a.name === tail[0] ? { ...a, name: tail[1] } : a);
-    if (cfg.default === tail[0]) cfg.default = tail[1];
-    saveConfig(cfg);
-    console.log(`renamed ${tail[0]} -> ${tail[1]}`);
-    return 0;
+    try {
+      const next = renameAccount(cfg, tail[0], tail[1]);
+      renameAccountDir(tail[0], tail[1]);
+      saveConfig(next);
+      console.log(`renamed ${tail[0]} -> ${tail[1]}`);
+      return 0;
+    } catch (e: any) {
+      console.error(e.message);
+      return e.message.startsWith("invalid") ? 2 : 1;
+    }
   }
   if (cmd === "use" && tail[0]) {
     if (!cfg.accounts.some(a => a.name === tail[0])) { console.error(`no account ${tail[0]}`); return 1; }
@@ -111,16 +112,15 @@ async function cli(): Promise<number> {
   if (cmd === "add") {
     const [provider, name] = tail;
     if (!provider || !name) { console.error("usage: origz add <provider> <name>"); return 2; }
-    if (!PROVIDERS.includes(provider)) {
-      console.error(`unknown provider ${provider} — valid: ${PROVIDERS.join(" ")}`);
-      return 2;
+    try {
+      const next = addAccount(cfg, provider, name);
+      saveConfig(next);
+      console.log(`added ${name} (${provider})`);
+      return 0;
+    } catch (e: any) {
+      console.error(e.message);
+      return e.message.startsWith("account ") ? 1 : 2;
     }
-    if (!validAccountName(name)) { console.error(`invalid account name "${name}"`); return 2; }
-    if (cfg.accounts.some(a => a.name === name)) { console.error(`account ${name} already exists`); return 1; }
-    cfg.accounts = [...cfg.accounts.filter(a => a.name !== name), { name, provider }];
-    saveConfig(cfg);
-    console.log(`added ${name} (${provider})`);
-    return 0;
   }
   if (cmd === "ls" || cmd === "accounts") {
     for (const a of cfg.accounts) console.log(`${a.name === cfg.default ? "*" : " "} ${a.name}\t${a.provider}\t${loginState(a)}`);

@@ -13,7 +13,7 @@
 | Quote / copy reply | Ctrl+R / copy | Ctrl+Y copy; no quote |
 | Dictation / voice call | yes | not yet |
 | Demo mode | yes | not yet |
-| Streaming tokens | yes | progress steps only |
+| Streaming tokens | yes | Gemini web streams partials; Muse shows progress steps |
 | Multi-account pool (Claude/Gemini/Copilot/Codex) | no | yes, rotation, context, failover, cooldowns |
 | Gemini web via browser session | no | yes, unofficial endpoint; context + failover |
 | Doctor self-test | no | yes, real login probes per account |

@@ -180,7 +180,65 @@ esac
     const { origzHome } = sandbox();
     const version = run(origzHome, ["--version"]);
     expect(version.exitCode).toBe(0);
-    expect(version.stdout.toString()).toContain("2.0.0");
+    expect(version.stdout.toString()).toContain("2.1.0");
     expect(run(origzHome, ["--help"]).exitCode).toBe(0);
+  });
+});
+
+describe("addAccount / renameAccount shared validation", () => {
+  test("adds, rejects duplicates and bad names without mutating", async () => {
+    const { addAccount, renameAccount } = await import("../src/bridge");
+    const cfg = { default: "a", accounts: [{ name: "a", provider: "muse" }] };
+    const next = addAccount(cfg, "codex", "jedek-1");
+    expect(next.accounts.length).toBe(2);
+    expect(cfg.accounts.length).toBe(1);
+    expect(() => addAccount(next, "claude", "jedek-1")).toThrow("already exists");
+    expect(() => addAccount(next, "claude", "/help")).toThrow("invalid");
+    expect(() => addAccount(next, "chatgpt", "gpt")).toThrow("unknown provider");
+    const renamed = renameAccount(next, "jedek-1", "quota-2");
+    expect(renamed.accounts[1].name).toBe("quota-2");
+    expect(() => renameAccount(next, "jedek-1", "a")).toThrow("already exists");
+  });
+});
+
+describe("gemini tokens and streaming frames", () => {
+  test("extracts at/bl/f.sid and parses partial frames", async () => {
+    const proc = Bun.spawnSync(["python3", "-c", `
+import importlib.util, json
+spec = importlib.util.spec_from_file_location("bridge", "bridge/bridge.py")
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+html = '{"SNlM0e":"at1","cfb2h":"bl1","FdrFJe":"sid1"}'
+tokens = m.extract_gemini_tokens(html)
+assert tokens == {"at": "at1", "bl": "bl1", "f_sid": "sid1"}, tokens
+for partial in ["Hel", "Hello ]] world"]:
+    inner = json.dumps([None,None,None,None,[[None,[partial]]]])
+    frame = json.dumps([["wrb.fr",None,inner]])
+    assert m.parse_gemini_frame(frame) == partial
+assert "hunter2" not in m._sanitize("SID=hunter2; x=1")
+print("ok")`], { cwd: join(import.meta.dir, "..") });
+    expect(proc.stdout.toString()).toContain("ok");
+  });
+});
+
+describe("context cap", () => {
+  test("contextual prompt stays within budget after many turns", async () => {
+    const { contextualPrompt, saveContext, CONTEXT_CHAR_LIMIT } = await import("../src/pool");
+    const home = mkdtempSync(join(tmpdir(), "origz-ctx-"));
+    // saveContext writes under ORIGZ_HOME from process env; use a
+    // subprocess so the cap is tested against the shipped code path.
+    const proc = Bun.spawnSync(["bun", "-e", `
+      const { saveContext, contextualPrompt, CONTEXT_CHAR_LIMIT } = await import("./src/pool.ts");
+      const msgs = [];
+      for (let i = 0; i < 40; i++) msgs.push({ role: "you", text: "x".repeat(1000) + i });
+      saveContext("ctx-test", msgs);
+      const prompt = contextualPrompt("ctx-test", "final question");
+      if (prompt.length > CONTEXT_CHAR_LIMIT + 100) throw new Error("too long " + prompt.length);
+      if (!prompt.endsWith("you: final question")) throw new Error("missing prompt");
+      console.log("ok", prompt.length);
+    `], { cwd: join(import.meta.dir, ".."), env: { ...process.env, ORIGZ_HOME: home } });
+    expect(proc.stdout.toString()).toContain("ok");
+    expect(CONTEXT_CHAR_LIMIT).toBe(12000);
+    expect(typeof contextualPrompt).toBe("function");
+    expect(typeof saveContext).toBe("function");
   });
 });

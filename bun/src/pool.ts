@@ -202,11 +202,21 @@ export function appendContext(account: string, prompt: string, reply: string) {
   saveContext(account, [...loadContext(account),
     { role: "you", text: prompt }, { role: account, text: reply }]);
 }
+export const CONTEXT_CHAR_LIMIT = 12_000;
 export function contextualPrompt(account: string, prompt: string): string {
   const history = loadContext(account);
-  return history.length
-    ? history.map(m => `${m.role}: ${m.text}`).join("\n\n") + `\n\nyou: ${prompt}`
-    : prompt;
+  if (!history.length) return prompt;
+  // Keep the most recent turns within a hard character budget so the
+  // prompt cannot grow without bound (Gemini web rejects huge f.req).
+  const lines: string[] = [];
+  let budget = CONTEXT_CHAR_LIMIT - prompt.length - 16;
+  for (const m of [...history].reverse()) {
+    const line = `${m.role}: ${m.text.slice(0, 2_000)}`;
+    if (line.length > budget) break;
+    lines.unshift(line);
+    budget -= line.length + 2;
+  }
+  return lines.length ? lines.join("\n\n") + `\n\nyou: ${prompt}` : prompt;
 }
 
 /** Send through the pool: rotate, fail over on rate limit/error, cool down. */

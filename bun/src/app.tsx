@@ -1,7 +1,7 @@
 import { TextAttributes } from "@opentui/core";
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Bridge, PROVIDERS, ensureBridgeDeps, hasLogin, loadConfig, loginState, renameAccountDir, saveConfig, trashAccountDir, validAccountName, type Config } from "./bridge";
+import { Bridge, PROVIDERS, addAccount, ensureBridgeDeps, hasLogin, loadConfig, loginState, renameAccount, renameAccountDir, saveConfig, trashAccountDir, type Config } from "./bridge";
 import { POOL_PROVIDERS, STRATEGIES, appendContext, bar, contextualPrompt, loadContext, loadPool, poolAccounts, poolSendAll, poolStatus, savePool, scrubEnv, usageLines, usagePercent } from "./pool";
 import { summarize, type PanelItem } from "./panel";
 import { Markdown } from "./markdown";
@@ -33,7 +33,8 @@ interface Thread { id: string; title: string; pinned: boolean }
 interface Candidate { index: number; browser: string; profile: string; expiry_ms: number }
 
 const PALETTE_COMMANDS = [
-  "/login", "/add muse ", "/account ", "/default ", "/remove ", "/rename ",
+  "/login", "/add muse ", "/add claude ", "/add gemini ", "/add copilot ",
+  "/add codex ", "/add gemini-browser ", "/account ", "/default ", "/remove ", "/rename ",
   "/new", "/main", "/threads", "/search ", "/export", "/approvals",
   "/pool", "/pin", "/theme", "/feed", "/goals", "/ideas", "/tasks",
   "/mail", "/files", "/spaces", "/connectors", "/clear", "/help",
@@ -48,8 +49,11 @@ export function App() {
   const [accountPicker, setAccountPicker] = useState(false);
   const [accountSel, setAccountSel] = useState(0);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
-  const [editing, setEditing] = useState<string | null>(null);
-  const [adding, setAdding] = useState<string | null>(null);
+  const [form, setForm] = useState<{
+    mode: "add" | "rename"; provider: string; name: string;
+    original?: string; error?: string;
+  } | null>(null);
+  const [partial, setPartial] = useState("");
   const [msgs, setMsgs] = useState<Msg[]>(() => {
     const initial = cfg.accounts.find(a => a.name === cfg.default);
     if (!initial) return [{ role: "origz", text: "No accounts yet. Ctrl+A then a to add one, Ctrl+L to log in." }];
@@ -96,6 +100,7 @@ export function App() {
       bridgeRef.current = new Bridge();
       bridgeRef.current.onProgress = step =>
         setProgressSteps(prev => prev[prev.length - 1] === step ? prev : [...prev.slice(-5), step]);
+      bridgeRef.current.onPartial = text => setPartial(text);
     }
     return bridgeRef.current;
   }, []);
@@ -180,10 +185,10 @@ export function App() {
     }
   }, [cfg, run]);
 
-  const vendorLogin = useCallback(async (provider: string) => {
+  const vendorLogin = useCallback(async (provider: string, name: string = account) => {
     const { join } = await import("node:path");
     const { ORIGZ_HOME } = await import("./bridge");
-    const dir = join(ORIGZ_HOME, "accounts", account);
+    const dir = join(ORIGZ_HOME, "accounts", name);
     const env = scrubEnv({ ...process.env });
     let cmd: string[];
     if (provider === "claude") { env.CLAUDE_CONFIG_DIR = dir; cmd = ["claude", "auth", "login"]; }
@@ -199,19 +204,19 @@ export function App() {
       console.error(`${provider} CLI not found? Install it first. ${e.message}`);
     }
     await renderer.resume();
-    setStatus(`${provider} login finished for ${account} — send a chat to verify`);
+    setStatus(`${provider} login finished for ${name} — send a chat to verify`);
   }, [account, renderer]);
 
-  const login = useCallback(() => {
-    const provider = cfg.accounts.find(a => a.name === account)?.provider ?? "muse";
+  const login = useCallback((name: string = account) => {
+    const provider = cfg.accounts.find(a => a.name === name)?.provider ?? "muse";
     if (["claude", "gemini", "copilot", "codex"].includes(provider)) {
-      void vendorLogin(provider);
+      void vendorLogin(provider, name);
       return;
     }
     return run("scanning browser profiles", async b => {
-    const isGemini = cfg.accounts.find(a => a.name === account)?.provider === "gemini-browser";
+    const isGemini = provider === "gemini-browser";
     const candidates: Candidate[] = await b.call(
-      { cmd: isGemini ? "gemini_candidates" : "candidates", account });
+      { cmd: isGemini ? "gemini_candidates" : "candidates", account: name });
     if (!candidates.length) {
       setMsgs(m => [...m, { role: "origz", text: isGemini
         ? "No Google session in any browser profile. Sign in to Google in Firefox/Chrome/Brave/Arc/Edge first, then Ctrl+L again."
@@ -250,51 +255,6 @@ export function App() {
   }, [account, run]);
 
   const send = useCallback((text: string) => {
-    if (adding) {
-      const name = text.trim().split(/\s+/)[0];
-      if (name && !validAccountName(name)) {
-        setStatus(`invalid account name "${name}" — letters, digits, . _ - only`);
-        setAdding(null);
-        return;
-      }
-      if (name && cfg.accounts.some(a => a.name === name)) {
-        setStatus(`account ${name} already exists`);
-        setAdding(null);
-        return;
-      }
-      if (name) {
-        const next = { ...cfg, accounts: [...cfg.accounts.filter(a => a.name !== name), { name, provider: adding }] };
-        setCfg(next); saveConfig(next); setAccount(name);
-        setStatus(`added ${name} (${adding}) — Ctrl+L to log in`);
-      }
-      setAdding(null);
-      return;
-    }
-    if (editing) {
-      const newName = text.trim().split(/\s+/)[0];
-      if (newName && !validAccountName(newName)) {
-        setStatus(`invalid account name "${newName}"`);
-        setEditing(null);
-        return;
-      }
-      if (newName && cfg.accounts.some(a => a.name === newName && a.name !== editing)) {
-        setStatus(`account ${newName} already exists`);
-        setEditing(null);
-        return;
-      }
-      if (newName && newName !== editing) {
-        renameAccountDir(editing, newName);
-        const next = {
-          default: cfg.default === editing ? newName : cfg.default,
-          accounts: cfg.accounts.map(a => a.name === editing ? { ...a, name: newName } : a),
-        };
-        setCfg(next); saveConfig(next);
-        if (account === editing) setAccount(newName);
-        setStatus(`renamed ${editing} → ${newName}`);
-      }
-      setEditing(null);
-      return;
-    }
     const cmd = text.trim();
     if (cmd.startsWith("/")) {
       const [name, ...rest] = cmd.slice(1).split(/\s+/);
@@ -325,12 +285,12 @@ export function App() {
         return;
       }
       if (name === "add" && rest.length === 2) {
-        if (!PROVIDERS.includes(rest[0])) { setStatus(`unknown provider ${rest[0]} — ${PROVIDERS.join(" ")}`); return; }
-        if (!validAccountName(rest[1])) { setStatus(`invalid account name "${rest[1]}"`); return; }
-        if (cfg.accounts.some(a => a.name === rest[1])) { setStatus(`account ${rest[1]} already exists`); return; }
-        const next = { ...cfg, accounts: [...cfg.accounts.filter(a => a.name !== rest[1]), { name: rest[1], provider: rest[0] }] };
-        setCfg(next); saveConfig(next); setAccount(rest[1]);
-        setStatus(`added ${rest[1]} — Ctrl+L to log in`);
+        try {
+          const next = addAccount(cfg, rest[0], rest[1]);
+          setCfg(next); saveConfig(next);
+          switchAccount(rest[1], next);
+          setStatus(`added ${rest[1]} (${rest[0]}) — Ctrl+L to log in`);
+        } catch (e: any) { setStatus(e.message); }
         return;
       }
       if (name === "account" && rest[0]) {
@@ -365,15 +325,13 @@ export function App() {
         return;
       }
       if (name === "rename" && rest.length === 2) {
-        if (!validAccountName(rest[1]) || cfg.accounts.some(a => a.name === rest[1])) {
-          setStatus(`cannot rename to ${rest[1]}`);
-          return;
-        }
-        renameAccountDir(rest[0], rest[1]);
-        const next = { ...cfg, accounts: cfg.accounts.map(a => a.name === rest[0] ? { ...a, name: rest[1] } : a) };
-        setCfg(next); saveConfig(next);
-        if (account === rest[0]) setAccount(rest[1]);
-        setStatus(`renamed ${rest[0]} → ${rest[1]}`);
+        try {
+          const next = renameAccount(cfg, rest[0], rest[1]);
+          renameAccountDir(rest[0], rest[1]);
+          setCfg(next); saveConfig(next);
+          if (account === rest[0]) setAccount(rest[1]);
+          setStatus(`renamed ${rest[0]} → ${rest[1]}`);
+        } catch (e: any) { setStatus(e.message); }
         return;
       }
       if (name === "clear") { setMsgs([]); return; }
@@ -414,6 +372,7 @@ export function App() {
     setMsgs(m => [...m, { role: "you", text }]);
     const provider = cfg.accounts.find(a => a.name === account)?.provider ?? "muse";
     if (provider === "gemini-browser") {
+      setPartial("");
       run(`${account} (Gemini) is thinking`, async b => {
         const order = pinned
           ? [account]
@@ -424,6 +383,7 @@ export function App() {
             const res = await b.call(
               { cmd: "gemini_send", account: name, text: contextualPrompt(name, text) }, 150_000);
             appendContext(name, text, res.reply);
+            setPartial("");
             setMsgs(m => [...m, { role: name, text: res.reply }]);
             setStatus(name === account ? "done" : `failover: ${account} → ${name}`);
             return;
@@ -462,12 +422,7 @@ export function App() {
       setAnswered(prev => new Set(prev).add(activeThread ?? "main"));
       setStatus("done");
     });
-  }, [account, activeThread, adding, cfg, confirmAction, editing, light, loadThreads, login, msgs, openPanel, pinned, run, switchAccount]);
-
-  useEffect(() => {
-    if (editing) { taRef.current?.setText(editing); setInput(editing); }
-    if (adding) { taRef.current?.setText(""); setInput(""); }
-  }, [editing, adding]);
+  }, [account, activeThread, cfg, confirmAction, light, loadThreads, login, msgs, openPanel, pinned, run, switchAccount]);
 
   useEffect(() => {
     const t = setInterval(() => setTick(x => x + 1), 500);
@@ -519,14 +474,50 @@ export function App() {
       return;
     }
     if (accountPicker) {
+      if (form) {
+        // Form captures keys first so d/e/j/k/q can be typed into names.
+        if (key.name === "escape") { setForm(null); return; }
+        if (key.name === "tab" || key.name === "right" || key.name === "left") {
+          if (form.mode === "add") {
+            const dir = key.name === "left" ? -1 : 1;
+            setForm(f => f && ({ ...f, provider: PROVIDERS[(PROVIDERS.indexOf(f.provider) + dir + PROVIDERS.length) % PROVIDERS.length], error: undefined }));
+          }
+          return;
+        }
+        if (key.name === "backspace") { setForm(f => f && ({ ...f, name: f.name.slice(0, -1), error: undefined })); return; }
+        if (key.ctrl && key.name === "c") { setForm(f => f && ({ ...f, name: "", error: undefined })); return; }
+        if (key.name === "return") {
+          try {
+            if (form.mode === "add") {
+              const next = addAccount(cfg, form.provider, form.name.trim());
+              setCfg(next); saveConfig(next);
+              setAccountSel(next.accounts.length - 1);
+              setForm(null);
+              setStatus(`added ${form.name.trim()} (${form.provider}) — Enter switch · l login`);
+            } else {
+              const next = renameAccount(cfg, form.original!, form.name.trim());
+              renameAccountDir(form.original!, form.name.trim());
+              setCfg(next); saveConfig(next);
+              if (account === form.original) setAccount(form.name.trim());
+              setForm(null);
+              setStatus(`renamed ${form.original} → ${form.name.trim()}`);
+            }
+          } catch (e: any) {
+            setForm(f => f && ({ ...f, error: e.message }));
+          }
+          return;
+        }
+        if (!key.ctrl && !key.meta && key.sequence && /^[ -~]+$/.test(key.sequence)) {
+          setForm(f => f && ({ ...f, name: f.name + key.sequence, error: undefined }));
+        }
+        return;
+      }
+      if (key.ctrl && key.name === "a") return; // already open; never fall into add
       if (key.name === "escape" || key.name === "q") setAccountPicker(false);
       else if (key.name === "down" || key.name === "j") setAccountSel(s => Math.min(s + 1, cfg.accounts.length - 1));
       else if (key.name === "up" || key.name === "k") setAccountSel(s => Math.max(s - 1, 0));
-      else if (key.name === "a") {
-        const providers = PROVIDERS;
-        setAdding(providers[0]);
-        setAccountPicker(false);
-        setStatus("add account: Tab cycles provider, type name, Enter saves");
+      else if (key.name === "a" && !key.ctrl && !key.meta) {
+        setForm({ mode: "add", provider: PROVIDERS[0], name: "" });
       }
       else if (key.name === "d" && cfg.accounts[accountSel]) {
         const target = cfg.accounts[accountSel];
@@ -544,10 +535,14 @@ export function App() {
         }
       }
       else if (key.name === "e" && cfg.accounts[accountSel]) {
-        setEditing(cfg.accounts[accountSel].name);
-        setInput(cfg.accounts[accountSel].name);
+        const target = cfg.accounts[accountSel];
+        setForm({ mode: "rename", provider: target.provider, name: target.name, original: target.name });
+      }
+      else if (key.name === "l" && cfg.accounts[accountSel]) {
+        const target = cfg.accounts[accountSel];
         setAccountPicker(false);
-        setStatus("edit name, Enter save · Esc cancel");
+        switchAccount(target.name);
+        setTimeout(() => login(target.name), 50);
       }
       else if (key.name === "*" && cfg.accounts[accountSel]) {
         const next = { ...cfg, default: cfg.accounts[accountSel].name };
@@ -566,13 +561,10 @@ export function App() {
       setAccountPicker(true);
       return;
     }
-    if (key.name === "escape" && (adding || editing)) {
-      setAdding(null); setEditing(null); setStatus("cancelled");
-      return;
-    }
     if (key.name === "escape" && busy) {
       abortRef.current?.abort();
       bridgeRef.current?.cancelAll();
+      setPartial("");
       setBusy(null);
       setStatus("cancelled");
       return;
@@ -601,11 +593,6 @@ export function App() {
       return;
     }
     if (key.ctrl && key.name === "b") { setSidebarFocus(f => !f); return; }
-    if (key.name === "tab" && adding) {
-      const providers = PROVIDERS;
-      setAdding(providers[(providers.indexOf(adding) + 1) % providers.length]);
-      return;
-    }
     if (key.name === "tab") {
       if (providerOf(account) !== "muse") {
         setAccountSel(Math.max(0, cfg.accounts.findIndex(a => a.name === account)));
@@ -758,6 +745,12 @@ export function App() {
                     <Markdown text={m.text} light={light} />
                   </box>
                 ))}
+                {partial && (
+                  <box flexDirection="column" marginBottom={1} flexShrink={0} width="100%">
+                    <text fg={T.accent} attributes={TextAttributes.BOLD}>{account} ▸</text>
+                    <Markdown text={partial} light={light} />
+                  </box>
+                )}
                 {busy && (
                   <box flexDirection="column">
                     <text fg={T.yellow}>◐ {busy}… {elapsed}s</text>
@@ -767,8 +760,6 @@ export function App() {
                   </box>
                 )}
               </scrollbox>
-              {adding && <text fg={T.yellow}>Add account · provider: {adding} (Tab to change) · type a name, Enter saves</text>}
-              {editing && <text fg={T.yellow}>Rename {editing}: type the new name, Enter saves</text>}
               <box height={Math.min(8, 2 + input.split("\n").length)} border borderColor={sidebarFocus ? T.border : T.accent} backgroundColor={T.panel} paddingX={1}>
                 <textarea ref={taRef} onContentChange={() => setInput(taRef.current?.plainText ?? "")}
                        focused={!sidebarFocus && !picker && !help && !accountPicker && !palette}
@@ -831,9 +822,11 @@ export function App() {
       )}
 
       {accountPicker && (
-        <box position="absolute" left={Math.max(2, Math.floor(width / 2) - 40)} top={4} width={80}
+        <box position="absolute" left={Math.max(1, Math.floor(width / 2) - 40)} top={3}
+             width={Math.min(80, width - 2)}
              border borderColor={T.accent} backgroundColor={T.panel} flexDirection="column" paddingX={2} paddingY={1}
-             title="Accounts — Enter switch · a add · e edit · d remove · * default · Esc">
+             title={form ? (form.mode === "add" ? "Add account" : `Rename ${form.original}`)
+                          : "Accounts — Enter switch · a add · e edit · d remove · l login · * default · Esc"}>
           {cfg.accounts.map((a, i) => {
             const pct = usagePercent(a.provider, a.name);
             return (
@@ -849,7 +842,19 @@ export function App() {
               </box>
             );
           })}
-          <text fg={T.muted}>a add · e edit · d remove (twice) · * default · providers: {PROVIDERS.join(" ")}</text>
+          {form ? (
+            <box flexDirection="column" marginTop={1} border borderColor={T.yellow} paddingX={1}>
+              <text fg={T.text}>
+                provider: {PROVIDERS.map(pr => pr === form.provider ? `[${pr}]` : pr).join(" ")}
+                {form.mode === "add" ? "  (Tab/←/→)" : ""}
+              </text>
+              <text fg={T.text}>name: {form.name}▌</text>
+              {form.error ? <text fg={T.red}>{form.error}</text> : null}
+              <text fg={T.muted}>Enter save · Esc back to accounts</text>
+            </box>
+          ) : (
+            <text fg={T.muted}>a add · e edit · d remove (twice) · l login · * default</text>
+          )}
         </box>
       )}
 
