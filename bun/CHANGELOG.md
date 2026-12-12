@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.1.6 — 2026-12-13
+
+- Gemini verified end-to-end from a clean VM: the modern payload gets
+  HTTP 200 and a real reply anonymously, while a replayed device-bound
+  Chromium session gets the empty 400. When the authenticated attempt
+  is rejected (or no SNlM0e token), origz now retries anonymously so
+  chat works; doctor marks the anonymous fallback explicitly.
+
 ## v2.1.5 — 2026-12-13
 
 - Gemini StreamGenerate now sends the `Authorization: SAPISIDHASH`

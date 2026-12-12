@@ -829,6 +829,59 @@ def _persist_session_cookies(cookie_file, session, fallback):
         return fallback
 
 
+def _read_gemini_stream(response):
+    best, last_emit = "", 0.0
+    try:
+        lines = response.iter_lines()
+    except Exception:
+        lines = response.text.splitlines()
+    for raw in lines:
+        line = raw.decode(errors="replace") if isinstance(raw, bytes) else str(raw)
+        candidate = parse_gemini_frame(line)
+        if len(candidate) > len(best):
+            best = candidate
+            now = time.monotonic()
+            if now - last_emit >= 0.1:
+                _emit({"event": "partial", "text": best})
+                last_emit = now
+    return best
+
+
+def _gemini_anonymous(rq, text):
+    """Zero-auth StreamGenerate. Verified working from a clean session:
+    Google serves basic generation without cookies, while a replayed
+    device-bound Chromium session gets an empty 400."""
+    import random
+    import uuid as _uuid
+    session, _ = _gemini_session(rq, "")
+    headers = {"Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+               "Origin": "https://gemini.google.com",
+               "Referer": "https://gemini.google.com/"}
+    r = session.get("https://gemini.google.com/app", headers=headers, timeout=20)
+    if r.status_code != 200:
+        return None
+    tokens = extract_gemini_tokens(r.text)
+    language = tokens["language"]
+    params = {"hl": language, "_reqid": str(random.randint(10000, 99999)), "rt": "c"}
+    if tokens["bl"]:
+        params["bl"] = tokens["bl"]
+    if tokens["f_sid"]:
+        params["f.sid"] = tokens["f_sid"]
+    request_uuid = str(_uuid.uuid4()).upper()
+    payload = build_gemini_payload(text, request_uuid, language)
+    url = ("https://gemini.google.com/_/BardChatUi/data/"
+           "assistant.lamda.BardFrontendService/StreamGenerate")
+    r = session.post(url, params=params,
+                     headers={**headers, "X-Same-Domain": "1",
+                              "x-goog-ext-525005358-jspb": f'["{request_uuid}",1]'},
+                     data={"at": tokens["at"] or "", "f.req": payload},
+                     timeout=120, stream=True)
+    if r.status_code != 200:
+        return None
+    best = _read_gemini_stream(r)
+    return best or None
+
+
 def gemini_send(account, text):
     """Gemini web chat using the extracted Google session cookies."""
     import random
@@ -867,6 +920,12 @@ def gemini_send(account, text):
     cookies = _persist_session_cookies(cookie_file, session, cookies)
     tokens = extract_gemini_tokens(r.text)
     if not tokens["at"]:
+        _emit({"event": "progress",
+               "step": "no authenticated token, retrying anonymously"})
+        anonymous = _gemini_anonymous(rq, text)
+        if anonymous:
+            _emit({"event": "partial", "text": anonymous})
+            return {"reply": anonymous, "anonymous": True}
         raise RuntimeError("Gemini token (SNlM0e) not found — profile may not be signed in to Google; Ctrl+L again")
     language = tokens["language"]
     params = {"hl": language, "_reqid": str(random.randint(10000, 99999)), "rt": "c"}
@@ -899,24 +958,17 @@ def gemini_send(account, text):
             f"prompt_chars: {len(text)} payload_chars: {len(payload)}\n"
             f"response_headers: {_sanitize(str(dict(r.headers)))[:500]}")
         log = _log_gemini_error(account, r.status_code, body, diagnostics)
+        _emit({"event": "progress",
+               "step": "authenticated session rejected, retrying anonymously"})
+        anonymous = _gemini_anonymous(rq, text)
+        if anonymous:
+            _emit({"event": "partial", "text": anonymous})
+            return {"reply": anonymous, "anonymous": True}
         raise RuntimeError(
             f"Gemini StreamGenerate -> {r.status_code}: {_sanitize(body)[:300]}"
             + (f" (log: {log})" if log else ""))
     cookies = _persist_session_cookies(cookie_file, session, cookies)
-    best, last_emit = "", 0.0
-    try:
-        lines = r.iter_lines()
-    except Exception:
-        lines = r.text.splitlines()
-    for raw in lines:
-        line = raw.decode(errors="replace") if isinstance(raw, bytes) else str(raw)
-        candidate = parse_gemini_frame(line)
-        if len(candidate) > len(best):
-            best = candidate
-            now = time.monotonic()
-            if now - last_emit >= 0.1:
-                _emit({"event": "partial", "text": best})
-                last_emit = now
+    best = _read_gemini_stream(r)
     if not best:
         raise RuntimeError("Gemini reply could not be parsed — Google may have changed the web endpoint; try Ctrl+L to refresh the session")
     _emit({"event": "partial", "text": best})
