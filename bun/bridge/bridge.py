@@ -530,8 +530,10 @@ def send(account, text, thread, wait):
 
 
 GEMINI_COOKIES = {"__Secure-1PSID", "__Secure-1PSIDTS", "__Secure-1PSIDCC",
+                  "__Secure-1PAPISID", "__Secure-3PAPISID",
                   "SID", "HSID", "SSID", "APISID", "SAPISID",
-                  "__Secure-3PSID", "__Secure-3PSIDTS", "NID"}
+                  "__Secure-3PSID", "__Secure-3PSIDTS", "__Secure-3PSIDCC",
+                  "NID", "COMPASS"}
 
 
 def _firefox_google_candidates():

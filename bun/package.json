@@ -1,6 +1,6 @@
 {
   "name": "origz",
-  "version": "2.1.3",
+  "version": "2.1.4",
   "type": "module",
   "bin": {
     "origz": "src/main.tsx"

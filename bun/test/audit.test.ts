@@ -180,7 +180,7 @@ esac
     const { origzHome } = sandbox();
     const version = run(origzHome, ["--version"]);
     expect(version.exitCode).toBe(0);
-    expect(version.stdout.toString()).toContain("2.1.3");
+    expect(version.stdout.toString()).toContain("2.1.4");
     expect(run(origzHome, ["--help"]).exitCode).toBe(0);
   });
 });

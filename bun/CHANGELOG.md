@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.1.4 — 2026-12-13
+
+- Gemini cookie set completed: `__Secure-1PAPISID`,
+  `__Secure-3PAPISID`, `__Secure-3PSIDCC`, and `COMPASS` were being
+  dropped during profile import. Re-import with Ctrl+L after updating.
+
 ## v2.1.3 — 2026-12-13
 
 - Doctor prints the sanitized Gemini diagnostic log inline on failure
