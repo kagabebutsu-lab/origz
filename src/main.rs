@@ -43,6 +43,8 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Log in to an account with its isolated config directory
+    Login { account: String },
     /// Non-interactive run: origz exec <account> "prompt" [--json]
     Exec {
         account: String,
@@ -137,6 +139,7 @@ fn main() -> ExitCode {
         "ls",
         "use",
         "rm",
+        "login",
         "exec",
         "usage",
         "history",
@@ -328,6 +331,30 @@ fn dispatch(cli: Cli) -> io::Result<i32> {
             store::save(&cfg)?;
             println!("removed {account}");
             Ok(0)
+        }
+        Some(Cmd::Login { account }) => {
+            let acct = cfg.accounts.get(&account).cloned().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("no account '{account}'"))
+            })?;
+            let p = providers::effective_provider(&acct)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown provider"))?;
+            if providers::which(p.bin).is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("'{}' is not installed; install: {}", p.bin, p.install),
+                ));
+            }
+            let args: Vec<String> = match p.login {
+                Some(login) => login.iter().map(|s| s.to_string()).collect(),
+                None => Vec::new(),
+            };
+            println!(
+                "logging in {account} ({}, {}) with isolated dir {}",
+                acct.provider,
+                acct.runtime,
+                store::account_dir(&account, &acct).display()
+            );
+            run::run_account(&cfg, &account, &args, false)
         }
         Some(Cmd::Exec {
             account,

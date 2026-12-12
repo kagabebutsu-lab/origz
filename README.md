@@ -31,6 +31,8 @@ origz main            # launch directly (exec on Unix)
 origz main -- --help  # forward arguments
 origz ls              # accounts + usage summary
 origz use main        # set default
+origz login muse-office
+origz login muse-private
 origz exec main "explain this repo" --json
 origz usage           # local tokens/cost + vendor quota where available
 origz history --search parser
