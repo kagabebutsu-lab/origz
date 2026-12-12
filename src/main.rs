@@ -1,5 +1,6 @@
 mod guard;
 mod history;
+mod muse;
 mod providers;
 mod run;
 mod skills;
@@ -36,6 +37,14 @@ enum Cmd {
     },
     /// Full-screen TUI (default when run in a terminal)
     Tui,
+    /// Muse module: your personal muse.ai agent (chat, feed, goals, ...)
+    Muse {
+        #[command(subcommand)]
+        cmd: MuseSub,
+        /// origz account slot holding the muse.ai login
+        #[arg(long, default_value = "muse-office")]
+        account: String,
+    },
     /// List accounts with usage summary
     Ls,
     /// Set the default account
@@ -97,6 +106,64 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum MuseSub {
+    /// Import the muse.ai login from your browser (Firefox, or Chromium on macOS)
+    Auth {
+        #[command(subcommand)]
+        cmd: MuseAuthSub,
+    },
+    /// Connection status: VM id and sessions
+    Status,
+    /// Main chat + side chats
+    Threads,
+    /// Recent messages
+    History {
+        #[arg(long)]
+        thread: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: u64,
+    },
+    /// Send a message to your Muse and wait for the reply
+    Send {
+        text: String,
+        #[arg(long)]
+        thread: Option<String>,
+        #[arg(long, default_value_t = 120)]
+        wait: u64,
+    },
+    /// Feed units
+    Feed {
+        #[arg(long, default_value_t = 5)]
+        limit: u64,
+    },
+    /// Goals
+    Goals,
+    /// Ideas
+    Ideas,
+    /// Scheduled tasks
+    Tasks,
+    /// Spaces
+    Spaces,
+    /// Wake the personal VM
+    Wake,
+    /// Escape hatch: any of the 457 gateway methods
+    Raw {
+        method: String,
+        #[arg(long, default_value = "{}")]
+        body: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum MuseAuthSub {
+    /// Read muse.ai cookies from a logged-in browser
+    Export {
+        #[arg(long, default_value = "auto")]
+        browser: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum SkillCmd {
     Add { source: String },
     Ls,
@@ -140,6 +207,7 @@ fn main() -> ExitCode {
     let known = [
         "add",
         "tui",
+        "muse",
         "ls",
         "use",
         "rm",
@@ -198,6 +266,16 @@ fn finish(r: io::Result<i32>) -> ExitCode {
 }
 
 pub fn login_account(cfg: &Config, account: &str) -> io::Result<i32> {
+    if cfg
+        .accounts
+        .get(account)
+        .map(|a| a.provider == "muse")
+        .unwrap_or(false)
+    {
+        // The muse module talks to the personal muse.ai agent: login is
+        // importing the browser session, like nikships/muse-cli.
+        return muse::auth_export(account, "auto");
+    }
     let acct = cfg.accounts.get(account).cloned().ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, format!("no account '{account}'"))
     })?;
@@ -241,6 +319,25 @@ fn dispatch(cli: Cli) -> io::Result<i32> {
     match cli.command {
         None => tui::run(&cfg),
         Some(Cmd::Tui) => tui::run(&cfg),
+        Some(Cmd::Muse { cmd, account }) => {
+            let cmd = match cmd {
+                MuseSub::Auth { cmd } => match cmd {
+                    MuseAuthSub::Export { browser } => muse::MuseCmd::AuthExport { browser },
+                },
+                MuseSub::Status => muse::MuseCmd::Status,
+                MuseSub::Threads => muse::MuseCmd::Threads,
+                MuseSub::History { thread, limit } => muse::MuseCmd::History { thread, limit },
+                MuseSub::Send { text, thread, wait } => muse::MuseCmd::Send { text, thread, wait },
+                MuseSub::Feed { limit } => muse::MuseCmd::Feed { limit },
+                MuseSub::Goals => muse::MuseCmd::Goals,
+                MuseSub::Ideas => muse::MuseCmd::Ideas,
+                MuseSub::Tasks => muse::MuseCmd::Tasks,
+                MuseSub::Spaces => muse::MuseCmd::Spaces,
+                MuseSub::Wake => muse::MuseCmd::Wake,
+                MuseSub::Raw { method, body } => muse::MuseCmd::Raw { method, body },
+            };
+            muse::run(&cfg, &account, cmd)
+        }
         Some(Cmd::Add {
             provider,
             name,

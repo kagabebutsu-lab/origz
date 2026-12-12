@@ -1,6 +1,6 @@
 [package]
 name = "origz"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "One CLI for all AI agent accounts: Claude, Copilot, Muse, Codex, and pi providers"
@@ -12,6 +12,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ratatui = "0.29"
 crossterm = "0.28"
+snow = "0.10"
+tungstenite = { version = "0.27", features = ["rustls-tls-webpki-roots"] }
+ureq = { version = "3", features = ["json"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+pbkdf2 = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
 
 [profile.release]
 strip = true

@@ -4,6 +4,7 @@
 //! don't have, wrapped around all of them.
 
 use crate::history::{self, Entry};
+use crate::muse;
 use crate::providers;
 use crate::run;
 use crate::skills;
@@ -57,6 +58,7 @@ enum View {
     History,
     Skills,
     Doctor,
+    Panel,
 }
 impl View {
     const ALL: [View; 6] = [
@@ -75,6 +77,7 @@ impl View {
             View::History => "History",
             View::Skills => "Skills",
             View::Doctor => "Doctor",
+            View::Panel => "Panel",
         }
     }
 }
@@ -86,6 +89,11 @@ enum Action {
     Login(String),
     Resume(Entry),
     Chat(String, String),
+    LoadThreads(String),
+    OpenThread(String, Option<String>),
+    NewSideChat(String),
+    FetchPanel(String, String),
+    Copy(String),
 }
 
 #[derive(Default, Clone)]
@@ -114,6 +122,13 @@ struct App {
     list_area: Rect,
     chat_input: String,
     transcript: Vec<(String, String)>,
+    sidebar: bool,
+    sidebar_focus: bool,
+    threads: Vec<(String, String, bool)>,
+    thread_selected: usize,
+    active_thread: Option<String>,
+    panel_title: String,
+    panel_lines: Vec<String>,
 }
 
 impl App {
@@ -140,6 +155,13 @@ impl App {
                 "Sesi Muse memakai akun muse.ai ini (slot muse-office).                  Ketik prompt, Enter kirim. Ctrl+P ganti akun, Tab pindah view."
                     .into(),
             )],
+            sidebar: true,
+            sidebar_focus: false,
+            threads: Vec::new(),
+            thread_selected: 0,
+            active_thread: None,
+            panel_title: String::new(),
+            panel_lines: Vec::new(),
         };
         app.refresh_local();
         // The Muse session is the owner's current muse.ai account.
@@ -208,12 +230,87 @@ impl App {
         *sel = (*sel as i32 + delta).clamp(0, len as i32 - 1) as usize;
     }
 
+    fn slash_command(&mut self, account: &str, cmd: &str) -> Action {
+        match cmd {
+            "help" => {
+                self.help = true;
+                Action::None
+            }
+            "main" => Action::OpenThread(account.to_string(), None),
+            "new" => Action::NewSideChat(account.to_string()),
+            "threads" | "chats" => {
+                self.sidebar = true;
+                self.sidebar_focus = true;
+                Action::LoadThreads(account.to_string())
+            }
+            "feed" => Action::FetchPanel(account.to_string(), "Feed".into()),
+            "goals" => Action::FetchPanel(account.to_string(), "Goals".into()),
+            "ideas" => Action::FetchPanel(account.to_string(), "Ideas".into()),
+            "tasks" => Action::FetchPanel(account.to_string(), "Tasks".into()),
+            "mail" => Action::FetchPanel(account.to_string(), "Mail".into()),
+            "files" => Action::FetchPanel(account.to_string(), "Files".into()),
+            "status" => {
+                self.transcript.push((
+                    "origz".into(),
+                    format!(
+                        "account {account} · thread {} · {} side chats loaded",
+                        self.active_thread.as_deref().unwrap_or("main"),
+                        self.threads.len()
+                    ),
+                ));
+                Action::None
+            }
+            other => {
+                self.transcript.push((
+                    "origz".into(),
+                    format!("unknown /{other} — try /help /threads /new /main /feed /goals /tasks"),
+                ));
+                Action::None
+            }
+        }
+    }
+
     fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> Action {
         if self.help {
             self.help = false;
             return Action::None;
         }
-        if mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('p') {
+        // muse-cli TUI shortcuts: Alt+1..7 panels, Ctrl+B sidebar,
+        // Ctrl+N new side chat, Ctrl+K palette, F1 help.
+        if mods.contains(KeyModifiers::ALT)
+            && let KeyCode::Char(c @ '1'..='7') = code
+        {
+            let account = self.current().cloned().unwrap_or_default();
+            return match c {
+                '1' => {
+                    self.view = View::Chat;
+                    Action::LoadThreads(account)
+                }
+                '2' => Action::FetchPanel(account, "Feed".into()),
+                '3' => Action::FetchPanel(account, "Goals".into()),
+                '4' => Action::FetchPanel(account, "Ideas".into()),
+                '5' => Action::FetchPanel(account, "Tasks".into()),
+                '6' => Action::FetchPanel(account, "Mail".into()),
+                _ => Action::FetchPanel(account, "Files".into()),
+            };
+        }
+        if code == KeyCode::F(1) {
+            self.help = true;
+            return Action::None;
+        }
+        if mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('b') {
+            self.sidebar = !self.sidebar;
+            self.sidebar_focus = self.sidebar;
+            return Action::None;
+        }
+        if mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('n') {
+            let account = self.current().cloned().unwrap_or_default();
+            self.view = View::Chat;
+            return Action::NewSideChat(account);
+        }
+        if mods.contains(KeyModifiers::CONTROL)
+            && (code == KeyCode::Char('p') || code == KeyCode::Char('k'))
+        {
             self.palette = !self.palette;
             self.filtering = self.palette;
             if self.palette {
@@ -222,13 +319,62 @@ impl App {
             return Action::None;
         }
         if self.view == View::Chat && !self.filtering {
+            if self.sidebar_focus {
+                match code {
+                    KeyCode::Tab | KeyCode::Esc => self.sidebar_focus = false,
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.thread_selected =
+                            (self.thread_selected + 1).min(self.threads.len().saturating_sub(1));
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.thread_selected = self.thread_selected.saturating_sub(1);
+                    }
+                    KeyCode::Enter => {
+                        self.sidebar_focus = false;
+                        let account = self.current().cloned().unwrap_or_default();
+                        let thread = self
+                            .threads
+                            .get(self.thread_selected)
+                            .map(|(id, _, _)| id.clone());
+                        return Action::OpenThread(account, thread);
+                    }
+                    _ => {}
+                }
+                return Action::None;
+            }
             match code {
                 KeyCode::Tab => {
-                    self.view = View::Dashboard;
-                    return Action::None;
+                    self.sidebar = true;
+                    self.sidebar_focus = true;
+                    let account = self.current().cloned().unwrap_or_default();
+                    return Action::LoadThreads(account);
                 }
                 KeyCode::Esc => {
                     self.view = View::Dashboard;
+                    return Action::None;
+                }
+                KeyCode::Char('c') if mods.contains(KeyModifiers::CONTROL) => {
+                    if self.chat_input.is_empty() {
+                        return Action::Quit;
+                    }
+                    self.chat_input.clear();
+                    return Action::None;
+                }
+                KeyCode::Char('r') if mods.contains(KeyModifiers::CONTROL) => {
+                    // Quote the last agent reply into the composer.
+                    if let Some((_, text)) = self.transcript.iter().rev().find(|(r, _)| r != "you")
+                    {
+                        let quoted: String = text.lines().map(|l| format!("> {l}\n")).collect();
+                        self.chat_input = format!("{quoted}\n");
+                        self.status = "quoted last reply · Esc cancel".into();
+                    }
+                    return Action::None;
+                }
+                KeyCode::Char('y') if mods.contains(KeyModifiers::CONTROL) => {
+                    if let Some((_, text)) = self.transcript.iter().rev().find(|(r, _)| r != "you")
+                    {
+                        return Action::Copy(text.clone());
+                    }
                     return Action::None;
                 }
                 KeyCode::Enter => {
@@ -238,6 +384,9 @@ impl App {
                     }
                     self.chat_input.clear();
                     let account = self.current().cloned().unwrap_or_default();
+                    if let Some(cmd) = prompt.strip_prefix('/') {
+                        return self.slash_command(&account, cmd.trim());
+                    }
                     self.transcript.push(("you".into(), prompt.clone()));
                     self.status = format!("{account} lagi mikir…");
                     return Action::Chat(account, prompt);
@@ -395,6 +544,14 @@ fn account_ready(app: &App, name: &str) -> (bool, String) {
     let Some(acct) = app.cfg.accounts.get(name) else {
         return (false, "missing".into());
     };
+    if acct.provider == "muse" {
+        // Personal muse.ai agent: ready when the browser login is imported.
+        return if muse::has_login(name) {
+            (true, "ready · muse.ai".into())
+        } else {
+            (false, "login needed: origz muse auth export".into())
+        };
+    }
     let bin = providers::bin_for(acct);
     if providers::which(bin).is_none() {
         return (false, format!("{bin} not installed"));
@@ -458,6 +615,7 @@ fn draw(f: &mut Frame, app: &mut App) {
 
     match app.view {
         View::Chat => draw_chat(f, app, rows[1]),
+        View::Panel => draw_panel(f, app, rows[1]),
         View::Dashboard | View::Accounts => draw_accounts(f, app, rows[1]),
         View::History => draw_history(f, app, rows[1]),
         View::Skills => draw_skills(f, app, rows[1]),
@@ -482,7 +640,107 @@ fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
+fn copy_osc52(text: &str) -> String {
+    // OSC 52 clipboard write; terminal must support/enable it.
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = text.as_bytes();
+    let mut encoded = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.len();
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let v = (b[0] << 16) | (b[1] << 8) | b[2];
+        encoded.push(TABLE[(v >> 18) as usize & 63] as char);
+        encoded.push(TABLE[(v >> 12) as usize & 63] as char);
+        encoded.push(if n > 1 {
+            TABLE[(v >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        encoded.push(if n > 2 {
+            TABLE[v as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b]52;c;{encoded}\x07");
+    let _ = out.flush();
+    "copied last reply (OSC 52)".into()
+}
+
+fn draw_panel(f: &mut Frame, app: &mut App, area: Rect) {
+    let lines: Vec<Line> = if app.panel_lines.is_empty() {
+        vec![Line::from("loading… (Alt+1 back to Chat)")]
+    } else {
+        app.panel_lines
+            .iter()
+            .map(|l| Line::from(l.clone()))
+            .collect()
+    };
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(panel(&format!(
+                "{} · Alt+1 Chat · Alt+2 Feed · Alt+3 Goals · Alt+4 Ideas · Alt+5 Tasks · Alt+6 Mail · Alt+7 Files",
+                app.panel_title
+            )))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
+    let area = if app.sidebar && area.width >= 90 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(30), Constraint::Min(40)])
+            .split(area);
+        let mut lines = vec![Line::from(Span::styled(
+            if app.active_thread.is_none() {
+                "● main chat"
+            } else {
+                "○ main chat (/main)"
+            },
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ))];
+        if app.threads.is_empty() {
+            lines.push(Line::from("Tab: load side chats"));
+        }
+        for (i, (id, title, pinned)) in app.threads.iter().enumerate() {
+            let marker = if app.active_thread.as_deref() == Some(id.as_str()) {
+                "●"
+            } else if *pinned {
+                "📌"
+            } else {
+                "○"
+            };
+            let style = if app.sidebar_focus && i == app.thread_selected {
+                Style::default().fg(TEXT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(MUTED)
+            };
+            lines.push(Line::from(Span::styled(format!("{marker} {title}"), style)));
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::from("Ctrl+N new · Ctrl+B hide"));
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(panel(if app.sidebar_focus {
+                    "Chats — j/k Enter"
+                } else {
+                    "Chats — Tab"
+                }))
+                .wrap(Wrap { trim: false }),
+            cols[0],
+        );
+        cols[1]
+    } else {
+        area
+    };
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(6), Constraint::Length(3)])
@@ -526,7 +784,7 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         Paragraph::new(format!("> {}▌", app.chat_input))
             .style(Style::default().fg(TEXT))
             .block(panel(
-                "Prompt — Enter kirim · Ctrl+P ganti akun · Tab dashboard",
+                "Prompt — Enter kirim · /help · Tab chats · Ctrl+K palette · Alt+1-7 panels",
             )),
         rows[1],
     );
@@ -851,7 +1109,7 @@ Enter          launch account (History: resume session)\n\
 l              log in to selected account\n\
 d              set selected as default\n\
 /              filter accounts by name or provider\n\
-Ctrl+P         command palette (type, Enter to launch)\n\
+Ctrl+P / Ctrl+K command palette\nAlt+1..7       Chat Feed Goals Ideas Tasks Mail Files\nTab            chat sidebar · Ctrl+B pin/hide · Ctrl+N new side chat\nCtrl+R quote last reply · Ctrl+Y copy last reply · Ctrl+C clear/quit\n/help /threads /new /main /feed /goals /tasks in chat (type, Enter to launch)\n\
 r              refresh     q/Esc quit     ? this help\n\
 Mouse          click an account to select it\n\
 \n\
@@ -998,6 +1256,34 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) 
             }
             Action::Chat(account, prompt) => {
                 terminal.draw(|f| draw(f, app))?;
+                let is_muse = app
+                    .cfg
+                    .accounts
+                    .get(&account)
+                    .map(|a| a.provider == "muse")
+                    .unwrap_or(false);
+                if is_muse {
+                    // Personal muse.ai agent session (this account), via gateway.
+                    match muse::send_wait(&account, &prompt, app.active_thread.as_deref(), 180) {
+                        Ok(result) => {
+                            let text = result["reply"]["text"]
+                                .as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    result["note"].as_str().unwrap_or("(no reply)").to_string()
+                                });
+                            app.transcript.push((account.clone(), text));
+                            app.status = format!("{account} selesai");
+                        }
+                        Err(e) => {
+                            app.transcript
+                                .push((account.clone(), format!("error: {e}")));
+                            app.status = format!("{account}: {e}");
+                        }
+                    }
+                    app.refresh();
+                    continue;
+                }
                 match run::exec_capture(&app.cfg, &account, &prompt, false) {
                     Ok(out) => {
                         let mut text = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1017,6 +1303,66 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) 
                     }
                 }
                 app.refresh();
+            }
+            Action::LoadThreads(account) => {
+                terminal.draw(|f| draw(f, app))?;
+                match muse::threads(&account) {
+                    Ok(threads) => {
+                        app.status = format!("{} side chats", threads.len());
+                        app.threads = threads;
+                    }
+                    Err(e) => app.status = format!("threads: {e}"),
+                }
+            }
+            Action::OpenThread(account, thread) => {
+                terminal.draw(|f| draw(f, app))?;
+                app.active_thread = thread.clone();
+                match muse::history_lines(&account, thread.as_deref(), 30) {
+                    Ok(lines) if !lines.is_empty() => {
+                        app.transcript = lines;
+                        app.status = "thread loaded".into();
+                    }
+                    Ok(_) => app.status = "empty thread".into(),
+                    Err(e) => app.status = format!("history: {e}"),
+                }
+                app.view = View::Chat;
+            }
+            Action::NewSideChat(account) => {
+                terminal.draw(|f| draw(f, app))?;
+                let title = if app.chat_input.trim().is_empty() {
+                    None
+                } else {
+                    Some(app.chat_input.trim().to_string())
+                };
+                match muse::start_session(&account, title.as_deref()) {
+                    Ok(sid) => {
+                        app.chat_input.clear();
+                        app.active_thread = Some(sid);
+                        app.transcript = vec![(
+                            "origz".into(),
+                            "Side chat baru. Ketik prompt pertama.".into(),
+                        )];
+                        app.status = "new side chat".into();
+                        if let Ok(threads) = muse::threads(&account) {
+                            app.threads = threads;
+                        }
+                    }
+                    Err(e) => app.status = format!("new side chat: {e}"),
+                }
+                app.view = View::Chat;
+            }
+            Action::FetchPanel(account, kind) => {
+                app.panel_title = kind.clone();
+                app.panel_lines = vec!["loading…".into()];
+                app.view = View::Panel;
+                terminal.draw(|f| draw(f, app))?;
+                match muse::panel_lines(&account, &kind) {
+                    Ok(lines) => app.panel_lines = lines,
+                    Err(e) => app.panel_lines = vec![format!("error: {e}")],
+                }
+            }
+            Action::Copy(text) => {
+                app.status = copy_osc52(&text);
             }
             Action::Resume(entry) => {
                 suspend(terminal)?;

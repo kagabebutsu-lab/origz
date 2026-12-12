@@ -72,8 +72,42 @@ layer the vendor TUIs (OpenCode, Claude Code, Copilot) don't have:
   that owns the session. **Skills** and **Doctor** views included.
 - Launching suspends the TUI and gives the vendor CLI the terminal;
   when it exits you land back in origz with usage/history refreshed.
-- Keys: `1`-`6`/`Tab` views, `j`/`k` move, `?` help, `q` quit.
+- Muse panels like muse-cli: `Alt+1`..`Alt+7` open Chat, Feed, Goals,
+  Ideas, Tasks, Mail, Files from the gateway; chat sidebar (`Tab` focus,
+  `Ctrl+B` pin/hide, `Ctrl+N` new side chat, `j`/`k`+`Enter` open thread,
+  history loads into the transcript and replies go to that thread).
+- `Ctrl+K`/`Ctrl+P` command palette, `F1`/`?` help, `Ctrl+C` clears the
+  composer (quits when empty), `Ctrl+R` quotes the last reply, `Ctrl+Y`
+  copies it via OSC 52, slash commands in chat: `/help /threads /new
+  /main /feed /goals /ideas /tasks /mail /files /status`.
+- Keys: `1`-`6` views, `j`/`k` move, `q` quit.
   Non-terminal output falls back to the plain picker.
+
+## Muse module (personal muse.ai agent)
+
+Modeled on [nikships/muse-cli](https://github.com/nikships/muse-cli) (MIT):
+the `muse` provider is your personal muse.ai agent, not Muse Code.
+Borrow the browser login once, then talk to your agent's VM gateway
+directly (HTTPS auth + Noise-XX WebSocket + protobuf envelopes):
+
+```sh
+origz muse auth export            # Firefox anywhere; Chrome/Brave/Arc/Edge on macOS
+origz muse status                 # VM id + sessions
+origz muse threads                # main chat + side chats
+origz muse history --limit 5
+origz muse send "summarize my unread" --wait 120
+origz muse feed --limit 5
+origz muse goals                  # also: ideas, tasks, spaces, wake
+origz muse raw chat.history --body '{"limit":5}'   # any of 457 gateway methods
+```
+
+Cookies live per account slot at `~/.origz/accounts/<name>/muse-cookies.txt`
+(mode 600), so multiple muse.ai accounts stay isolated:
+`origz muse --account muse-private status`. `origz login muse-office` is
+the same auth export. In the TUI, Chat on a muse account sends to that
+account's main chat through the gateway and shows the reply in place.
+Every command prints JSON. Internal APIs are unversioned and can change;
+respect muse.ai's terms and rate limits.
 
 ## Multi-agent team runs
 
