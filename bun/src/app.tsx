@@ -2,15 +2,17 @@ import { TextAttributes } from "@opentui/core";
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bridge, ensureBridgeDeps, hasLogin, loadConfig, saveConfig, type Config } from "./bridge";
-import { POOL_PROVIDERS, loadPool, poolSend, poolStatus, savePool } from "./pool";
+import { POOL_PROVIDERS, bar, loadPool, poolSend, poolStatus, savePool, usagePercent } from "./pool";
+import { Markdown } from "./markdown";
 
 const T = {
   bg: "#0b0e14", panel: "#11151f", border: "#232a3a", text: "#e6e9f0",
   muted: "#8b93a7", accent: "#7dd3fc", green: "#4ade80", yellow: "#facc15",
   red: "#f87171", violet: "#c4b5fd",
 };
-const VIEWS = ["Chat", "Feed", "Goals", "Ideas", "Tasks", "Mail", "Files"] as const;
-type View = (typeof VIEWS)[number];
+const MUSE_VIEWS = ["Chat", "Feed", "Goals", "Ideas", "Tasks", "Mail", "Files"] as const;
+const POOL_VIEWS = ["Chat", "Pool", "Usage", "Accounts"] as const;
+type View = string;
 const PANEL_METHOD: Record<string, [string, any]> = {
   Feed: ["feed.list", { limit: 20 }], Goals: ["goals.list", null],
   Ideas: ["api.idea-cards.list", null], Tasks: ["tasks.list", null],
@@ -39,6 +41,8 @@ export function App() {
   const [cfg, setCfg] = useState<Config>(() => loadConfig());
   const [account, setAccount] = useState(cfg.default);
   const [view, setView] = useState<View>("Chat");
+  const [accountPicker, setAccountPicker] = useState(false);
+  const [accountSel, setAccountSel] = useState(0);
   const [msgs, setMsgs] = useState<Msg[]>([{
     role: "origz",
     text: hasLogin(cfg.default)
@@ -80,9 +84,22 @@ export function App() {
     setStatus("chats loaded");
   }), [account, run]);
 
+  const providerOf = useCallback((name: string) =>
+    cfg.accounts.find(a => a.name === name)?.provider ?? "muse", [cfg]);
+  const viewsFor = useCallback((name: string): readonly string[] =>
+    providerOf(name) === "muse" ? MUSE_VIEWS : POOL_VIEWS, [providerOf]);
+
   const openPanel = useCallback((v: View) => {
     setView(v);
     if (v === "Chat") return;
+    if (v === "Pool" || v === "Usage") { setPanelLines(poolStatus()); return; }
+    if (v === "Accounts") {
+      setPanelLines(cfg.accounts.map(a => {
+        const pct = usagePercent(a.provider, a.name);
+        return `${a.name === account ? "●" : "○"} ${a.name} · ${a.provider} · ${bar(pct)} ${pct}%`;
+      }));
+      return;
+    }
     if (v === "Files") { setPanelLines(["Files arrive in chat replies; ask Muse to list them."]); return; }
     run(`loading ${v}`, async b => {
       const [method, body] = PANEL_METHOD[v];
@@ -150,7 +167,7 @@ export function App() {
         }
         return;
       }
-      const panel = VIEWS.find(v => v.toLowerCase() === name);
+      const panel = [...MUSE_VIEWS, ...POOL_VIEWS].find(v => v.toLowerCase() === name);
       if (panel) return openPanel(panel);
       setStatus(`unknown /${name} — /help /login /add /account /new /main /threads`);
       return;
@@ -201,6 +218,23 @@ export function App() {
       return;
     }
     if (help) { setHelp(false); return; }
+    if (accountPicker) {
+      if (key.name === "escape" || key.name === "q") setAccountPicker(false);
+      else if (key.name === "down" || key.name === "j") setAccountSel(s => Math.min(s + 1, cfg.accounts.length - 1));
+      else if (key.name === "up" || key.name === "k") setAccountSel(s => Math.max(s - 1, 0));
+      else if (key.name === "return" && cfg.accounts[accountSel]) {
+        const next = cfg.accounts[accountSel];
+        setAccount(next.name); setActiveThread(null); setThreads([]); setView("Chat");
+        setAccountPicker(false);
+        setStatus(`switched to ${next.name} (${next.provider})`);
+      }
+      return;
+    }
+    if ((key.ctrl && key.name === "a") || key.sequence === "\x01") {
+      setAccountSel(Math.max(0, cfg.accounts.findIndex(a => a.name === account)));
+      setAccountPicker(true);
+      return;
+    }
     if (key.name === "escape" && busy) { setBusy(null); setStatus("cancelled"); return; }
     if ((key.ctrl && key.name === "l") || key.sequence === "\x0c") return login();
     if (key.ctrl && key.name === "c") {
@@ -209,7 +243,7 @@ export function App() {
       return;
     }
     if (key.name === "f1") return setHelp(true);
-    if (key.meta && /^[1-7]$/.test(key.name)) return openPanel(VIEWS[Number(key.name) - 1]);
+    if (key.meta && /^[1-7]$/.test(key.name)) { const v = viewsFor(account)[Number(key.name) - 1]; if (v) openPanel(v); return; }
     if (key.ctrl && key.name === "n") return send("/new");
     if (key.ctrl && key.name === "b") { setSidebarFocus(f => !f); return; }
     if (key.name === "tab") {
@@ -241,7 +275,7 @@ export function App() {
     <box width="100%" height="100%" flexDirection="column" backgroundColor={T.bg}>
       <box flexDirection="row" height={3} border borderColor={T.border} backgroundColor={T.panel} paddingX={1} gap={1}>
         <text fg={T.accent} attributes={TextAttributes.BOLD}>◆ origz</text>
-        {VIEWS.map((v, i) => (
+        {viewsFor(account).map((v, i) => (
           <box key={v} onMouseDown={() => openPanel(v)} backgroundColor={view === v ? T.accent : undefined} paddingX={1}>
             <text fg={view === v ? T.bg : T.muted}>{i + 1} {v}</text>
           </box>
@@ -278,7 +312,7 @@ export function App() {
                   <box key={i} flexDirection="column" marginBottom={1}>
                     <text fg={m.role === "you" ? T.green : m.role === "origz" ? T.yellow : T.accent}
                           attributes={TextAttributes.BOLD}>{m.role}</text>
-                    <text fg={T.text} wrapMode="word">{m.text}</text>
+                    <Markdown text={m.text} />
                   </box>
                 ))}
                 {busy && <text fg={T.yellow}>◐ {busy}… {elapsed}s</text>}
@@ -301,7 +335,7 @@ export function App() {
       <box height={1} paddingX={1} flexDirection="row" gap={2}>
         <text fg={busy ? T.yellow : T.muted}>{busy ? `◐ ${busy}… ${elapsed}s` : status}</text>
         <box flexGrow={1} />
-        <text fg={T.muted}>Ctrl+L login · Tab chats · Alt+1..7 panel · F1 help · Ctrl+C quit</text>
+        <text fg={T.muted}>Ctrl+A accounts · Ctrl+L login · Tab chats · Alt+1..7 panel · F1 help</text>
       </box>
 
       {picker && (
@@ -318,6 +352,31 @@ export function App() {
             </box>
           ))}
           <text fg={T.muted}>↑↓/angka/klik pilih · Enter impor · Esc batal. Profil = akun muse.ai yang login di situ.</text>
+        </box>
+      )}
+
+      {accountPicker && (
+        <box position="absolute" left={Math.max(2, Math.floor(width / 2) - 40)} top={4} width={80}
+             border borderColor={T.accent} backgroundColor={T.panel} flexDirection="column" paddingX={2} paddingY={1}
+             title="Accounts — Ctrl+A · ↑↓ Enter pindah · Esc tutup">
+          {cfg.accounts.map((a, i) => {
+            const pct = usagePercent(a.provider, a.name);
+            return (
+              <box key={a.name} paddingX={1}
+                   backgroundColor={i === accountSel ? T.accent : undefined}
+                   onMouseDown={() => {
+                     setAccount(a.name); setActiveThread(null); setThreads([]);
+                     setView("Chat"); setAccountPicker(false);
+                     setStatus(`switched to ${a.name} (${a.provider})`);
+                   }}>
+                <text fg={i === accountSel ? T.bg : T.text}>
+                  {a.name === account ? "●" : "○"} {a.name} · {a.provider} · {bar(pct, 12)} {pct}%
+                  {a.provider === "muse" ? (hasLogin(a.name) ? " · logged in" : " · no login") : ""}
+                </text>
+              </box>
+            );
+          })}
+          <text fg={T.muted}>/add &lt;provider&gt; &lt;nama&gt; buat akun baru · provider: muse claude gemini copilot gemini-browser</text>
         </box>
       )}
 

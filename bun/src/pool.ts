@@ -23,7 +23,7 @@ export function savePool(state: PoolState) {
   writeFileSync(STATE_PATH, JSON.stringify(state, null, 2));
 }
 
-export const POOL_PROVIDERS = ["claude", "gemini", "copilot"] as const;
+export const POOL_PROVIDERS = ["claude", "gemini", "copilot", "gemini-browser"] as const;
 
 export function poolAccounts(provider: string): Account[] {
   return loadConfig().accounts.filter(a => a.provider === provider);
@@ -67,6 +67,11 @@ function providerCommand(provider: string, account: string, prompt: string) {
       env.GEMINI_HOME = dir;
       env.HOME = dir;
       return { cmd: ["gemini", "-p", prompt], env };
+    case "gemini-browser":
+      // Gemini in the browser: open gemini.google.com in the account's
+      // browser profile (folder name stored in the account dir marker).
+      return { cmd: ["open", "-a", "Brave Browser", "--args",
+                     `--profile-directory=${account}`, "https://gemini.google.com/app"], env };
     case "copilot":
       env.COPILOT_HOME = dir;
       delete env.GH_TOKEN; delete env.GITHUB_TOKEN;
@@ -118,6 +123,19 @@ export async function poolSend(provider: string, prompt: string): Promise<PoolRe
   throw new Error(`all ${provider} pool accounts failed (${tried.join(", ")}): ${lastError?.message}`);
 }
 
+export function usagePercent(provider: string, name: string): number {
+  const state = loadPool();
+  const total = poolAccounts(provider)
+    .reduce((sum, a) => sum + usageOf(state, a.name).sends, 0);
+  if (!total) return 0;
+  return Math.round((usageOf(state, name).sends / total) * 100);
+}
+
+export function bar(percent: number, width = 20): string {
+  const filled = Math.round((percent / 100) * width);
+  return "█".repeat(filled) + "░".repeat(width - filled);
+}
+
 export function poolStatus(): string[] {
   const state = loadPool();
   const lines = [`strategy: ${state.strategy} (/pool strategy round-robin|least-used|failover)`];
@@ -128,7 +146,8 @@ export function poolStatus(): string[] {
       const u = usageOf(state, a.name);
       const cool = u.cooldownUntil > Date.now()
         ? ` · cooldown ${Math.ceil((u.cooldownUntil - Date.now()) / 60000)}m` : "";
-      lines.push(`${provider} · ${a.name} · sends ${u.sends} · failures ${u.failures}${cool}`);
+      const pct = usagePercent(provider, a.name);
+      lines.push(`${provider} · ${a.name} · ${bar(pct)} ${pct}% · sends ${u.sends} · failures ${u.failures}${cool}`);
     }
   }
   return lines;
