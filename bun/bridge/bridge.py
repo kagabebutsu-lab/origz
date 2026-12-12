@@ -425,7 +425,7 @@ def send(account, text, thread, wait):
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         time.sleep(1)
-        events = history_events(gw, thread, 10)
+        events = history_events(gw, thread, 30)
         for e in events:
             name = str(e.get("event_name", ""))
             if name and "message" not in name:
@@ -435,9 +435,23 @@ def send(account, text, thread, wait):
                 progress(f"using tool: {payload.get('tool') or payload.get('tool_name')}")
             if "approval" in name or payload.get("approval_id"):
                 progress("waiting for your approval — check the Muse app or press F2")
-        for e in sorted(events, key=lambda x: x.get("seq", 0)):
-            if is_reply(e, baseline) and event_text(e):
-                return {"reply": event_text(e), "seq": e.get("seq")}
+        replies = [e for e in sorted(events, key=lambda x: x.get("seq", 0))
+                   if is_reply(e, baseline) and event_text(e)]
+        if replies:
+            # Muse often answers in several bubbles. Wait until the
+            # reply set is stable for 3 seconds, then return ALL of them
+            # joined, never just the first bubble.
+            signature = tuple(e.get("seq") for e in replies)
+            if signature == getattr(send, "_sig", None):
+                if time.monotonic() - getattr(send, "_since", 0) >= 3:
+                    send._sig = None
+                    return {"reply": "\n\n".join(event_text(e) for e in replies),
+                            "bubbles": len(replies),
+                            "seq": replies[-1].get("seq")}
+            else:
+                send._sig = signature
+                send._since = time.monotonic()
+                progress(f"receiving reply ({len(replies)} bubble(s) so far)")
     return {"reply": None, "note": f"no reply within {wait}s (message was sent)"}
 
 

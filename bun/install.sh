@@ -9,7 +9,7 @@ if ! command -v bun >/dev/null 2>&1; then
 fi
 command -v python3 >/dev/null 2>&1 || { echo "python3 3.10+ required"; exit 1; }
 mkdir -p "$DIR" "$BIN"
-curl -fsSL "https://github.com/kagabebutsu-lab/origz/releases/download/v1.8.1/origz-bun.tar.gz" | tar -xz -C "$DIR" --strip-components=1
+curl -fsSL "https://github.com/kagabebutsu-lab/origz/releases/download/v1.8.2/origz-bun.tar.gz" | tar -xz -C "$DIR" --strip-components=1
 cd "$DIR" && bun install --production >/dev/null
 printf '#!/bin/sh\nexec bun "%s/src/main.tsx" "$@"\n' "$DIR" > "$BIN/origz"
 chmod +x "$BIN/origz"

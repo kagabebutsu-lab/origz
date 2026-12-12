@@ -543,7 +543,7 @@ export function App() {
         <box flexGrow={1} flexDirection="column" minHeight={0}>
           {view === "Chat" ? (
             <>
-              <scrollbox flexGrow={1} minHeight={0} stickyScroll stickyStart="bottom"
+              <scrollbox flexGrow={1} minHeight={0} stickyScroll stickyStart="bottom" scrollY
                          border borderColor={T.border} backgroundColor={T.panel} paddingX={1}>
                 {msgs.map((m, i) => (
                   <box key={i} flexDirection="column" marginBottom={1} flexShrink={0} width="100%">
