@@ -167,13 +167,54 @@ fn firefox_roots() -> Vec<PathBuf> {
     roots
 }
 
+#[derive(Clone, Debug)]
+pub struct LoginCandidate {
+    pub browser: String,
+    pub profile: String,
+    pub cookies: String,
+    pub expiry_ms: i64,
+}
+
+impl LoginCandidate {
+    pub fn label(&self) -> String {
+        let days = ((self.expiry_ms
+            - SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0))
+            / 86_400_000)
+            .max(0);
+        format!("{} · {} · expires in {days}d", self.browser, self.profile)
+    }
+}
+
+/// Every browser profile with a live muse.ai login, newest first.
+pub fn login_candidates() -> Vec<LoginCandidate> {
+    let mut all = firefox_candidates();
+    all.extend(chromium_candidates(None));
+    // Dedupe identical sessions copied across profiles.
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|c| {
+        let hatch = c
+            .cookies
+            .split(';')
+            .find(|p| p.trim().starts_with("hatch_sess="))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        seen.insert(hatch)
+    });
+    all.sort_by_key(|c| std::cmp::Reverse(c.expiry_ms));
+    all
+}
+
 /// Firefox stores cookie values in plain text on every platform.
-fn export_firefox() -> Option<(String, String)> {
+fn firefox_candidates() -> Vec<LoginCandidate> {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    let mut best: Option<(i64, String, String)> = None;
+    let mut out = Vec::new();
     for root in firefox_roots() {
         let Ok(entries) = std::fs::read_dir(&root) else {
             continue;
@@ -229,14 +270,23 @@ fn export_firefox() -> Option<(String, String)> {
             })();
             let _ = std::fs::remove_file(&tmp);
             if let Some((expiry, cookies)) = found {
-                let source = format!("firefox ({})", entry.file_name().to_string_lossy());
-                if best.as_ref().map(|(e, _, _)| expiry > *e).unwrap_or(true) {
-                    best = Some((expiry, cookies, source));
-                }
+                out.push(LoginCandidate {
+                    browser: "firefox".into(),
+                    profile: entry.file_name().to_string_lossy().to_string(),
+                    cookies,
+                    expiry_ms: expiry,
+                });
             }
         }
     }
-    best.map(|(_, c, s)| (c, s))
+    out
+}
+
+fn export_firefox() -> Option<(String, String)> {
+    firefox_candidates()
+        .into_iter()
+        .max_by_key(|c| c.expiry_ms)
+        .map(|c| (c.cookies, format!("firefox ({})", c.profile)))
 }
 
 #[cfg(target_os = "macos")]
@@ -286,7 +336,8 @@ fn decrypt_chromium_value(encrypted: &[u8], key: &[u8], host: &str) -> Option<St
 
 /// macOS Chromium browsers: decrypt muse.ai rows with the Safe Storage key.
 #[cfg(target_os = "macos")]
-fn export_chromium(only: Option<&str>) -> Option<(String, String)> {
+fn chromium_candidates(only: Option<&str>) -> Vec<LoginCandidate> {
+    let mut out = Vec::new();
     let base = home().join("Library/Application Support");
     let now_us = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -367,17 +418,71 @@ fn export_chromium(only: Option<&str>) -> Option<(String, String)> {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .to_string();
-                    return Some((parts.join("; "), format!("{name} ({profile_name})")));
+                    out.push(LoginCandidate {
+                        browser: name.to_string(),
+                        profile: profile_name,
+                        cookies: parts.join("; "),
+                        expiry_ms: 0,
+                    });
+                    break;
                 }
             }
         }
     }
-    None
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn export_chromium(only: Option<&str>) -> Option<(String, String)> {
+    chromium_candidates(only)
+        .into_iter()
+        .next()
+        .map(|c| (c.cookies, format!("{} ({})", c.browser, c.profile)))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn chromium_candidates(_only: Option<&str>) -> Vec<LoginCandidate> {
+    Vec::new()
 }
 
 #[cfg(not(target_os = "macos"))]
 fn export_chromium(_only: Option<&str>) -> Option<(String, String)> {
     None
+}
+
+/// Save a chosen candidate as the account login and verify it.
+pub fn auth_use_candidate(account: &str, candidate: &LoginCandidate) -> io::Result<i32> {
+    save_cookies(
+        account,
+        &candidate.cookies,
+        &format!("{} ({})", candidate.browser, candidate.profile),
+    )?;
+    verify_login(account)
+}
+
+fn verify_login(account: &str) -> io::Result<i32> {
+    eprintln!("verifying login with the gateway…");
+    match Gateway::connect(account) {
+        Ok(mut gw) => {
+            let sessions = gw
+                .call_json("sessions.list", &json!({}), None, None)
+                .ok()
+                .and_then(|v| v["sessions"].as_array().map(|a| a.len()))
+                .unwrap_or(0);
+            println!(
+                "login OK — vm {} · {sessions} sessions. Run: origz",
+                gw.vm_id
+            );
+            Ok(0)
+        }
+        Err(e) => {
+            eprintln!(
+                "cookies saved, but gateway verification failed: {e}\n\
+                 Run: origz muse status --account {account}"
+            );
+            Ok(1)
+        }
+    }
 }
 
 pub fn auth_export(account: &str, browser: &str) -> io::Result<i32> {
@@ -1270,14 +1375,51 @@ fn is_reply(event: &Value, baseline: i64) -> bool {
 
 /// Send to the main chat (or a side chat) and wait for the reply by
 /// polling history — the same approach muse-cli uses.
+static GATEWAY_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, Gateway>>> =
+    std::sync::Mutex::new(None);
+
+/// Reuse one gateway connection per account: auth + session + hatch token
+/// + Noise handshake happen once, not on every action.
+fn with_gateway<T>(account: &str, f: impl FnOnce(&mut Gateway) -> io::Result<T>) -> io::Result<T> {
+    let cached = {
+        let mut guard = GATEWAY_CACHE.lock().unwrap();
+        guard.get_or_insert_with(Default::default).remove(account)
+    };
+    let mut gw = match cached {
+        Some(gw) => gw,
+        None => Gateway::connect(account)?,
+    };
+    match f(&mut gw) {
+        Ok(value) => {
+            let mut guard = GATEWAY_CACHE.lock().unwrap();
+            guard
+                .get_or_insert_with(Default::default)
+                .insert(account.to_string(), gw);
+            Ok(value)
+        }
+        Err(e) => Err(e), // drop broken connection; next call reconnects
+    }
+}
+
 pub fn send_wait(
     account: &str,
     text: &str,
     thread: Option<&str>,
     wait_secs: u64,
 ) -> io::Result<Value> {
-    let mut gw = Gateway::connect(account)?;
-    let baseline = history_events(&mut gw, thread, 1)?
+    with_gateway(account, |gw| {
+        send_wait_on(gw, account, text, thread, wait_secs)
+    })
+}
+
+fn send_wait_on(
+    gw: &mut Gateway,
+    account: &str,
+    text: &str,
+    thread: Option<&str>,
+    wait_secs: u64,
+) -> io::Result<Value> {
+    let baseline = history_events(gw, thread, 1)?
         .iter()
         .map(|e| e["seq"].as_i64().unwrap_or(0))
         .max()
@@ -1297,7 +1439,7 @@ pub fn send_wait(
     }
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
     while Instant::now() < deadline {
-        if let Ok(events) = history_events(&mut gw, thread, 10) {
+        if let Ok(events) = history_events(gw, thread, 10) {
             let mut sorted = events;
             sorted.sort_by_key(|e| e["seq"].as_i64().unwrap_or(0));
             for event in &sorted {
@@ -1323,7 +1465,9 @@ pub fn send_wait(
 pub enum MuseCmd {
     AuthExport {
         browser: String,
+        profile: Option<String>,
     },
+    AuthList,
     Status,
     Threads,
     History {
@@ -1369,7 +1513,34 @@ pub fn run(cfg: &Config, account: &str, cmd: MuseCmd) -> io::Result<i32> {
         eprintln!("created account slot {account}");
     }
     match cmd {
-        MuseCmd::AuthExport { browser } => auth_export(account, &browser),
+        MuseCmd::AuthExport { browser, profile } => {
+            if let Some(profile) = profile {
+                let candidates = login_candidates();
+                let Some(candidate) = candidates.iter().find(|c| {
+                    c.profile.to_lowercase().contains(&profile.to_lowercase())
+                        && (browser == "auto" || c.browser == browser)
+                }) else {
+                    eprintln!("no profile matching {profile:?}; available:");
+                    for c in &candidates {
+                        eprintln!("  {}", c.label());
+                    }
+                    return Ok(1);
+                };
+                auth_use_candidate(account, candidate)
+            } else {
+                auth_export(account, &browser)
+            }
+        }
+        MuseCmd::AuthList => {
+            let candidates = login_candidates();
+            if candidates.is_empty() {
+                println!("no muse.ai login found in any browser profile");
+            }
+            for (i, c) in candidates.iter().enumerate() {
+                println!("{}. {}", i + 1, c.label());
+            }
+            Ok(0)
+        }
         MuseCmd::Send { text, thread, wait } => {
             let result = send_wait(account, &text, thread.as_deref(), wait)?;
             print_json(&result);
@@ -1434,50 +1605,52 @@ pub fn run(cfg: &Config, account: &str, cmd: MuseCmd) -> io::Result<i32> {
 
 /// Side chats for the TUI sidebar: (session_id, title, pinned).
 pub fn threads(account: &str) -> io::Result<Vec<(String, String, bool)>> {
-    let mut gw = Gateway::connect(account)?;
-    let value = gw.call_json("sessions.list", &json!({}), None, None)?;
-    let mut out = Vec::new();
-    if let Some(list) = value["sessions"].as_array() {
-        for s in list {
-            if s["archived"].as_bool().unwrap_or(false) {
-                continue;
+    with_gateway(account, |gw| {
+        let value = gw.call_json("sessions.list", &json!({}), None, None)?;
+        let mut out = Vec::new();
+        if let Some(list) = value["sessions"].as_array() {
+            for s in list {
+                if s["archived"].as_bool().unwrap_or(false) {
+                    continue;
+                }
+                let id = s["session_id"].as_str().unwrap_or_default().to_string();
+                let title = s["title"]
+                    .as_str()
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("(untitled)")
+                    .to_string();
+                out.push((id, title, s["pinned"].as_bool().unwrap_or(false)));
             }
-            let id = s["session_id"].as_str().unwrap_or_default().to_string();
-            let title = s["title"]
-                .as_str()
-                .filter(|t| !t.is_empty())
-                .unwrap_or("(untitled)")
-                .to_string();
-            out.push((id, title, s["pinned"].as_bool().unwrap_or(false)));
         }
-    }
-    out.sort_by_key(|(_, _, pinned)| !pinned);
-    Ok(out)
+        out.sort_by_key(|(_, _, pinned)| !pinned);
+        Ok(out)
+    })
 }
 
 pub fn start_session(account: &str, title: Option<&str>) -> io::Result<String> {
-    let mut gw = Gateway::connect(account)?;
-    let res = gw.call_json(
-        "session.start",
-        &json!({}),
-        Some(&json!({"method": "/api/session/start",
-                      "params": {"origin": "fresh", "lifecycle": "persistent"}})),
-        None,
-    )?;
-    let sid = res["session_id"]
-        .as_str()
-        .or_else(|| res["id"].as_str())
-        .unwrap_or_default()
-        .to_string();
-    if let (Some(title), false) = (title, sid.is_empty()) {
-        let _ = gw.call_json(
-            "session.rename",
+    with_gateway(account, |gw| {
+        let res = gw.call_json(
+            "session.start",
             &json!({}),
-            Some(&json!({"session_id": sid, "title": title})),
+            Some(&json!({"method": "/api/session/start",
+                      "params": {"origin": "fresh", "lifecycle": "persistent"}})),
             None,
-        );
-    }
-    Ok(sid)
+        )?;
+        let sid = res["session_id"]
+            .as_str()
+            .or_else(|| res["id"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        if let (Some(title), false) = (title, sid.is_empty()) {
+            let _ = gw.call_json(
+                "session.rename",
+                &json!({}),
+                Some(&json!({"session_id": sid, "title": title})),
+                None,
+            );
+        }
+        Ok(sid)
+    })
 }
 
 /// Transcript lines for a thread (or main chat): (role, text).
@@ -1486,42 +1659,44 @@ pub fn history_lines(
     thread: Option<&str>,
     limit: u64,
 ) -> io::Result<Vec<(String, String)>> {
-    let mut gw = Gateway::connect(account)?;
-    let events = history_events(&mut gw, thread, limit)?;
-    let mut out = Vec::new();
-    for e in &events {
-        let text = event_text(e);
-        if text.is_empty() {
-            continue;
+    with_gateway(account, |gw| {
+        let events = history_events(gw, thread, limit)?;
+        let mut out = Vec::new();
+        for e in &events {
+            let text = event_text(e);
+            if text.is_empty() {
+                continue;
+            }
+            let role = e["payload"]["role"]
+                .as_str()
+                .or_else(|| e["event_name"].as_str())
+                .unwrap_or("assistant")
+                .replace("message.", "");
+            out.push((role, text));
         }
-        let role = e["payload"]["role"]
-            .as_str()
-            .or_else(|| e["event_name"].as_str())
-            .unwrap_or("assistant")
-            .replace("message.", "");
-        out.push((role, text));
-    }
-    Ok(out)
+        Ok(out)
+    })
 }
 
 /// One-line summaries for the TUI panels (Feed/Goals/Ideas/Tasks/Mail/Files).
 pub fn panel_lines(account: &str, kind: &str) -> io::Result<Vec<String>> {
-    let mut gw = Gateway::connect(account)?;
-    let (method, body): (&str, Option<Value>) = match kind {
-        "Feed" => ("feed.list", Some(json!({"limit": 20}))),
-        "Goals" => ("goals.list", None),
-        "Ideas" => ("api.idea-cards.list", None),
-        "Tasks" => ("tasks.list", None),
-        "Mail" => ("email.threads.list", None),
-        "Files" => {
-            return Ok(vec![
-                "Files arrive in chat replies; use `origz muse history` to list them.".into(),
-            ]);
-        }
-        _ => ("sessions.list", None),
-    };
-    let value = gw.call_json(method, &json!({}), body.as_ref(), None)?;
-    Ok(summarize(&value))
+    with_gateway(account, |gw| {
+        let (method, body): (&str, Option<Value>) = match kind {
+            "Feed" => ("feed.list", Some(json!({"limit": 20}))),
+            "Goals" => ("goals.list", None),
+            "Ideas" => ("api.idea-cards.list", None),
+            "Tasks" => ("tasks.list", None),
+            "Mail" => ("email.threads.list", None),
+            "Files" => {
+                return Ok(vec![
+                    "Files arrive in chat replies; use `origz muse history` to list them.".into(),
+                ]);
+            }
+            _ => ("sessions.list", None),
+        };
+        let value = gw.call_json(method, &json!({}), body.as_ref(), None)?;
+        Ok(summarize(&value))
+    })
 }
 
 fn summarize(value: &Value) -> Vec<String> {

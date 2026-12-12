@@ -97,6 +97,7 @@ enum Action {
     FetchPanel(String, String),
     Copy(String),
     Update,
+    UseLogin(String, muse::LoginCandidate),
 }
 
 #[derive(Default, Clone)]
@@ -134,6 +135,8 @@ struct App {
     panel_lines: Vec<String>,
     busy: Option<(u64, String, Instant)>,
     job_gen: u64,
+    login_picker: Option<(String, Vec<muse::LoginCandidate>, usize)>,
+    sidebar_area: Rect,
 }
 
 impl App {
@@ -169,6 +172,8 @@ impl App {
             panel_lines: Vec::new(),
             busy: None,
             job_gen: 0,
+            login_picker: None,
+            sidebar_area: Rect::default(),
         };
         app.refresh_local();
         // The Muse session is the owner's current muse.ai account.
@@ -319,6 +324,52 @@ impl App {
     }
 
     fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> Action {
+        // Login picker overlay: choose which browser profile to import.
+        if let Some((account, candidates, selected)) = self.login_picker.clone() {
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => self.login_picker = None,
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let next = (selected + 1).min(candidates.len().saturating_sub(1));
+                    self.login_picker = Some((account, candidates, next));
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.login_picker = Some((account, candidates, selected.saturating_sub(1)));
+                }
+                KeyCode::Char(c @ '1'..='9') => {
+                    let i = c as usize - '1' as usize;
+                    if i < candidates.len() {
+                        self.login_picker = Some((account, candidates, i));
+                    }
+                }
+                KeyCode::Enter => {
+                    self.login_picker = None;
+                    if let Some(candidate) = candidates.into_iter().nth(selected) {
+                        return Action::UseLogin(account, candidate);
+                    }
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
+        // Global login shortcut, works in every view including Chat.
+        if mods.contains(KeyModifiers::CONTROL)
+            && code == KeyCode::Char('l')
+            && let Some(account) = self.current().cloned()
+        {
+            return Action::Login(account);
+        }
+        // Alt+←/→ cycle sections from anywhere.
+        if mods.contains(KeyModifiers::ALT) && matches!(code, KeyCode::Left | KeyCode::Right) {
+            let i = View::ALL.iter().position(|v| *v == self.view).unwrap_or(0);
+            let next = if code == KeyCode::Right {
+                (i + 1) % View::ALL.len()
+            } else {
+                (i + View::ALL.len() - 1) % View::ALL.len()
+            };
+            self.view = View::ALL[next];
+            self.sidebar_focus = false;
+            return Action::None;
+        }
         if self.help {
             self.help = false;
             return Action::None;
@@ -701,6 +752,40 @@ fn draw(f: &mut Frame, app: &mut App) {
         rows[2],
     );
 
+    if let Some((account, candidates, selected)) = &app.login_picker {
+        let width = area.width.saturating_sub(8).min(90);
+        let height = (candidates.len() as u16 + 6).min(area.height.saturating_sub(4));
+        let popup = Rect {
+            x: (area.width.saturating_sub(width)) / 2,
+            y: (area.height.saturating_sub(height)) / 2,
+            width,
+            height,
+        };
+        f.render_widget(ratatui::widgets::Clear, popup);
+        let mut lines = vec![Line::from(Span::styled(
+            format!("Login {account} — pilih profil browser (↑↓/angka, Enter, Esc)"),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ))];
+        for (i, c) in candidates.iter().enumerate() {
+            let style = if i == *selected {
+                Style::default()
+                    .fg(BG)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(TEXT)
+            };
+            lines.push(Line::from(Span::styled(
+                format!(" {}. {} ", i + 1, c.label()),
+                style,
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            "Profil = akun muse.ai yang sedang login di profil itu.",
+            Style::default().fg(MUTED),
+        )));
+        f.render_widget(Paragraph::new(lines).block(panel("login · Ctrl+L")), popup);
+    }
     if app.help {
         draw_help(f, area);
     }
@@ -768,6 +853,7 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(30), Constraint::Min(40)])
             .split(area);
+        app.sidebar_area = cols[0];
         let mut lines = vec![Line::from(Span::styled(
             if app.active_thread.is_none() {
                 "● main chat"
@@ -1268,6 +1354,7 @@ enum JobResult {
     Panel(String, Result<Vec<String>, String>),
     Login(String, Result<String, String>),
     Update(Result<String, String>),
+    LoginCandidates(String, Vec<muse::LoginCandidate>),
 }
 
 fn spawn_job<F>(tx: &Sender<(u64, JobResult)>, job_id: u64, job: F)
@@ -1337,6 +1424,24 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) 
                         .push(("origz".into(), format!("login {account}: {e}")));
                     app.status = format!("login {account}: {e}");
                 }
+                JobResult::LoginCandidates(account, candidates) => {
+                    if candidates.is_empty() {
+                        app.transcript.push((
+                            "origz".into(),
+                            "no muse.ai login in any browser profile — log in at muse.ai first, then Ctrl+L".into(),
+                        ));
+                        app.status = "no browser login found".into();
+                    } else if candidates.len() == 1 {
+                        app.status = format!("found {} — importing…", candidates[0].label());
+                        app.login_picker = Some((account, candidates, 0));
+                    } else {
+                        app.status = format!(
+                            "{} browser profiles with muse.ai login — pick one",
+                            candidates.len()
+                        );
+                        app.login_picker = Some((account, candidates, 0));
+                    }
+                }
                 JobResult::Update(Ok(msg)) => {
                     app.transcript.push(("origz".into(), msg));
                     app.status = "updated — restart origz to use the new binary".into();
@@ -1358,6 +1463,46 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) 
         let action = match event::read()? {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 app.on_key(key.code, key.modifiers)
+            }
+            Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) && m.row == 1 => {
+                // Click a header tab: brand+tagline occupy ~38 cols.
+                let mut x = 39u16;
+                for v in View::ALL {
+                    let w = v.title().len() as u16 + 5;
+                    if m.column >= x && m.column < x + w {
+                        app.view = v;
+                        app.sidebar_focus = false;
+                        break;
+                    }
+                    x += w;
+                }
+                Action::None
+            }
+            Event::Mouse(m)
+                if m.kind == MouseEventKind::Down(MouseButton::Left)
+                    && app.view == View::Chat
+                    && m.column >= app.sidebar_area.x
+                    && m.column < app.sidebar_area.x + app.sidebar_area.width
+                    && m.row > app.sidebar_area.y
+                    && m.row < app.sidebar_area.y + app.sidebar_area.height =>
+            {
+                app.sidebar_focus = true;
+                let idx = (m.row - app.sidebar_area.y - 1) as usize;
+                if idx == 0 {
+                    app.active_thread = None;
+                    app.sidebar_focus = false;
+                    app.status = "main chat".into();
+                    Action::None
+                } else if let Some((id, _, _)) = app.threads.get(idx - 1).cloned() {
+                    app.thread_selected = idx - 1;
+                    app.sidebar_focus = false;
+                    match app.current().cloned() {
+                        Some(account) => Action::OpenThread(account, Some(id)),
+                        None => Action::None,
+                    }
+                } else {
+                    Action::None
+                }
             }
             Event::Mouse(m)
                 if m.kind == MouseEventKind::Down(MouseButton::Left)
@@ -1417,14 +1562,11 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) 
                     let job_id = app.job_gen;
                     app.busy = Some((
                         job_id,
-                        format!("login {name} (approve keychain if asked)"),
+                        format!("scanning browser profiles for {name}"),
                         Instant::now(),
                     ));
                     spawn_job(&tx, job_id, move || {
-                        let result = muse::auth_export(&name, "auto")
-                            .map(|_| format!("login {name} OK — chat ready"))
-                            .map_err(|e| e.to_string());
-                        JobResult::Login(name, result)
+                        JobResult::LoginCandidates(name, muse::login_candidates())
                     });
                 } else {
                     suspend(terminal)?;
@@ -1436,6 +1578,21 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) 
                         Err(e) => format!("login {name}: {e}"),
                     };
                 }
+            }
+            Action::UseLogin(name, candidate) => {
+                app.job_gen += 1;
+                let job_id = app.job_gen;
+                app.busy = Some((
+                    job_id,
+                    format!("login {} from {}", name, candidate.label()),
+                    Instant::now(),
+                ));
+                spawn_job(&tx, job_id, move || {
+                    let result = muse::auth_use_candidate(&name, &candidate)
+                        .map(|_| format!("login {name} OK — chat ready"))
+                        .map_err(|e| e.to_string());
+                    JobResult::Login(name, result)
+                });
             }
             Action::Update => {
                 app.job_gen += 1;

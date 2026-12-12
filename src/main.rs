@@ -160,7 +160,12 @@ enum MuseAuthSub {
     Export {
         #[arg(long, default_value = "auto")]
         browser: String,
+        /// Browser profile name substring (see `auth list`)
+        #[arg(long)]
+        profile: Option<String>,
     },
+    /// List every browser profile with a live muse.ai login
+    List,
 }
 
 #[derive(Subcommand)]
@@ -322,7 +327,10 @@ fn dispatch(cli: Cli) -> io::Result<i32> {
         Some(Cmd::Muse { cmd, account }) => {
             let cmd = match cmd {
                 MuseSub::Auth { cmd } => match cmd {
-                    MuseAuthSub::Export { browser } => muse::MuseCmd::AuthExport { browser },
+                    MuseAuthSub::Export { browser, profile } => {
+                        muse::MuseCmd::AuthExport { browser, profile }
+                    }
+                    MuseAuthSub::List => muse::MuseCmd::AuthList,
                 },
                 MuseSub::Status => muse::MuseCmd::Status,
                 MuseSub::Threads => muse::MuseCmd::Threads,
