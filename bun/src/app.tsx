@@ -546,7 +546,7 @@ export function App() {
               <scrollbox flexGrow={1} minHeight={0} stickyScroll stickyStart="bottom"
                          border borderColor={T.border} backgroundColor={T.panel} paddingX={1}>
                 {msgs.map((m, i) => (
-                  <box key={i} flexDirection="column" marginBottom={1}>
+                  <box key={i} flexDirection="column" marginBottom={1} flexShrink={0} width="100%">
                     <text fg={m.role === "you" ? T.green : m.role === "origz" ? T.yellow : T.accent}
                           attributes={TextAttributes.BOLD}>{m.role}</text>
                     <Markdown text={m.text} />

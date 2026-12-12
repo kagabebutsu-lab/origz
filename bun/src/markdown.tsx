@@ -17,7 +17,7 @@ export function Markdown({ text }: { text: string }) {
       const lang = parts[i];
       const code = parts[i + 1] ?? "";
       blocks.push(
-        <box key={i} flexDirection="column" backgroundColor={T.codeBg}
+        <box key={i} flexDirection="column" flexShrink={0} width="100%" backgroundColor={T.codeBg}
              border borderColor="#232a3a" paddingX={1} marginY={1}>
           {lang ? <text fg={T.muted}>{lang}</text> : null}
           {code.replace(/\n$/, "").split("\n").map((line, j) => (
@@ -28,12 +28,12 @@ export function Markdown({ text }: { text: string }) {
       i++; // skip code part
     }
   }
-  return <box flexDirection="column">{blocks}</box>;
+  return <box flexDirection="column" flexShrink={0} width="100%">{blocks}</box>;
 }
 
 function Prose({ text }: { text: string }) {
   return (
-    <box flexDirection="column">
+    <box flexDirection="column" flexShrink={0} width="100%">
       {text.split("\n").map((line, i) => {
         if (/^#{1,3}\s/.test(line))
           return <text key={i} fg={T.accent} attributes={TextAttributes.BOLD} wrapMode="word">
