@@ -2,6 +2,7 @@ import { TextAttributes } from "@opentui/core";
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bridge, ensureBridgeDeps, hasLogin, loadConfig, saveConfig, type Config } from "./bridge";
+import { POOL_PROVIDERS, loadPool, poolSend, poolStatus, savePool } from "./pool";
 
 const T = {
   bg: "#0b0e14", panel: "#11151f", border: "#232a3a", text: "#e6e9f0",
@@ -138,12 +139,40 @@ export function App() {
         } else setStatus(`no account ${rest[0]} — /add muse ${rest[0]}`);
         return;
       }
+      if (name === "pool") {
+        if (rest[0] === "strategy" && ["round-robin", "least-used", "failover"].includes(rest[1])) {
+          const state = loadPool();
+          state.strategy = rest[1] as typeof state.strategy;
+          savePool(state);
+          setStatus(`pool strategy: ${rest[1]}`);
+        } else {
+          setMsgs(m => [...m, { role: "origz", text: poolStatus().join("\n") }]);
+        }
+        return;
+      }
       const panel = VIEWS.find(v => v.toLowerCase() === name);
       if (panel) return openPanel(panel);
       setStatus(`unknown /${name} — /help /login /add /account /new /main /threads`);
       return;
     }
     setMsgs(m => [...m, { role: "you", text }]);
+    const provider = cfg.accounts.find(a => a.name === account)?.provider ?? "muse";
+    if ((POOL_PROVIDERS as readonly string[]).includes(provider)) {
+      setBusy(`${provider} pool lagi mikir`); busySince.current = Date.now();
+      poolSend(provider, text)
+        .then(res => {
+          setMsgs(m => [...m, { role: res.account, text: res.text }]);
+          setStatus(res.tried.length > 1
+            ? `failover: ${res.tried.join(" → ")}`
+            : `via ${res.account}`);
+        })
+        .catch((e: any) => {
+          setMsgs(m => [...m, { role: "origz", text: `error: ${e.message}` }]);
+          setStatus(`error: ${e.message}`);
+        })
+        .finally(() => setBusy(null));
+      return;
+    }
     run(`${account} lagi mikir`, async b => {
       const res = await b.call({ cmd: "send", account, text, thread: activeThread, wait: 300 }, 330_000);
       setMsgs(m => [...m, { role: account, text: res.reply ?? res.note ?? "(no reply)" }]);

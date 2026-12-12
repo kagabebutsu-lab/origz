@@ -3,6 +3,7 @@ import { createCliRenderer } from "@opentui/core";
 import { createRoot } from "@opentui/react";
 import { App } from "./app";
 import { Bridge, ensureBridgeDeps, loadConfig, saveConfig } from "./bridge";
+import { loadPool, poolSend, poolStatus, savePool } from "./pool";
 
 const args = process.argv.slice(2);
 
@@ -26,6 +27,23 @@ async function cli(): Promise<number> {
   if (cmd === "ls" || cmd === "accounts") {
     for (const a of cfg.accounts) console.log(`${a.name === cfg.default ? "*" : " "} ${a.name}\t${a.provider}`);
     return 0;
+  }
+  if (cmd === "pool") {
+    if (tail[0] === "status" || !tail[0]) { console.log(poolStatus().join("\n")); return 0; }
+    if (tail[0] === "strategy") {
+      const state = loadPool();
+      state.strategy = tail[1] as typeof state.strategy;
+      savePool(state);
+      console.log(`pool strategy: ${tail[1]}`);
+      return 0;
+    }
+    if (tail[0] === "send") {
+      const res = await poolSend(tail[1], tail.slice(2).join(" "));
+      console.log(`[${res.account}] ${res.text}`);
+      return 0;
+    }
+    console.error("usage: origz pool status|strategy <s>|send <claude|gemini|copilot> <prompt>");
+    return 2;
   }
   await ensureBridgeDeps(s => console.error(s));
   const bridge = new Bridge();
