@@ -49,7 +49,8 @@ origz history --search parser
 origz resume <id>
 origz skill add <git|path> | ls | rm <name> | sync
 origz doctor
-origz update --tools
+origz update            # self-update to latest release
+origz update --tools    # also update vendor CLIs
 ```
 
 In native mode, `/account <name>` inside pi switches accounts and

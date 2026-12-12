@@ -218,9 +218,39 @@ pub fn doctor(cfg: &Config) -> i32 {
 
 pub fn update(cfg: &Config, tools: bool) -> io::Result<i32> {
     println!(
-        "origz {} — update via your installer (brew upgrade origz / cargo install origz / GitHub Releases)",
+        "origz {} — checking latest release…",
         env!("CARGO_PKG_VERSION")
     );
+    // Self-update: rerun the curl installer into this binary's directory.
+    // Accounts in ~/.origz are untouched.
+    #[cfg(windows)]
+    let status = Command::new("powershell")
+        .args([
+            "-ExecutionPolicy",
+            "ByPass",
+            "-c",
+            "irm https://raw.githubusercontent.com/kagabebutsu-lab/origz/main/install.ps1 | iex",
+        ])
+        .status();
+    #[cfg(not(windows))]
+    let status = {
+        let install_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(
+            "curl -fsSL https://raw.githubusercontent.com/kagabebutsu-lab/origz/main/install.sh | sh",
+        );
+        if let Some(dir) = install_dir {
+            cmd.env("ORIGZ_INSTALL_DIR", dir);
+        }
+        cmd.status()
+    };
+    match status {
+        Ok(s) if s.success() => println!("origz updated to the latest release"),
+        Ok(s) => println!("self-update exited with {s}; rerun the curl installer manually"),
+        Err(e) => println!("self-update failed: {e}; rerun the curl installer manually"),
+    }
     if tools {
         let mut seen = Vec::new();
         for account in cfg.accounts.values() {

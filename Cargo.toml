@@ -1,6 +1,6 @@
 [package]
 name = "origz"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT"
 description = "One CLI for all AI agent accounts: Claude, Copilot, Muse, Codex, and pi providers"
