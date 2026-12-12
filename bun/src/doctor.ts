@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Bridge, ORIGZ_HOME, ensureBridgeDeps, hasLogin, loadConfig, loginState } from "./bridge";
 import { countItems } from "./panel";
@@ -83,7 +83,17 @@ export async function doctor(): Promise<number> {
             { cmd: "gemini_send", account: account.name, text: "Reply with exactly: OK" }, 150_000);
           add(`gemini login ${account.name}`, /ok/i.test(res.reply), res.reply.slice(0, 60));
         } catch (e: any) {
-          add(`gemini login ${account.name}`, false, e.message.slice(0, 160));
+          add(`gemini login ${account.name}`, false, e.message.slice(0, 200));
+          // Print the sanitized diagnostic log so one doctor paste is
+          // enough to debug an empty-body 400.
+          const match = /\(log: ([^)]+)\)/.exec(e.message);
+          if (match && existsSync(match[1])) {
+            for (const line of readFileSync(match[1], "utf8").split("\n").slice(0, 12))
+              console.log(`    ${line}`);
+          }
+          console.log("    hint: if tokens are present but StreamGenerate still 400s,");
+          console.log("    the Chromium session is likely device-bound. Sign in to");
+          console.log("    Google in Firefox, then Ctrl+L and pick the Firefox profile.");
         }
       }
     }

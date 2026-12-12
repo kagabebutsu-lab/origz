@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.1.3 — 2026-12-13
+
+- Doctor prints the sanitized Gemini diagnostic log inline on failure
+  and hints at device-bound Chromium sessions (use a Firefox profile).
+
 ## v2.1.2 — 2026-12-13
 
 - Gemini web still returned an empty 400 with raw Cookie-header
