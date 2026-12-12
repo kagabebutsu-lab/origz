@@ -8,6 +8,43 @@ import { doctor } from "./doctor";
 
 const args = process.argv.slice(2);
 
+/** Named commands mirroring muse-cli, mapped to gateway routes. */
+const COMMAND_METHODS: Record<string, (tail: string[]) => [string, any]> = {
+  feed: () => ["feed.list", { limit: 20 }],
+  "feed-status": () => ["feed.status", null],
+  "feed-react": t => ["feed.unit.reaction", { unit_id: t[0], reaction: t[1] ?? "like" }],
+  "feed-prompt": () => ["feed.prompt.get", null],
+  goals: () => ["goals.list", null],
+  goal: t => ["goals.get", { id: t[0], goal_id: t[0] }],
+  ideas: () => ["api.idea-cards.list", null],
+  idea: t => ["api.idea-cards.detail", { id: t[0], card_id: t[0] }],
+  "idea-exec": t => ["api.idea-cards.execute", { id: t[0], card_id: t[0] }],
+  tasks: () => ["tasks.list", null],
+  "task-runs": () => ["tasks.runs", null],
+  "task-run": t => ["tasks.run", { id: t[0], task_id: t[0] }],
+  "task-pause": t => ["tasks.pause", { id: t[0], task_id: t[0] }],
+  "task-resume": t => ["tasks.resume", { id: t[0], task_id: t[0] }],
+  "task-delete": t => ["tasks.delete", { id: t[0], task_id: t[0] }],
+  voices: () => ["voice.catalog", null],
+  voice: () => ["voice.active_voice", null],
+  mail: () => ["email.threads.list", null],
+  "email-thread": t => ["email.threads.get", { id: t[0], thread_id: t[0] }],
+  "email-message": t => ["email.messages.get", { id: t[0], message_id: t[0] }],
+  peers: () => ["peers.list", null],
+  "peers-status": () => ["peers.status", null],
+  unread: () => ["chat.unread_count", null],
+  seen: t => ["chat.mark_seen", { session_id: t[0] }],
+  search: t => ["chat.search", { query: t.join(" ") }],
+  "delete-message": t => ["chat.delete_message", { id: t[0], message_id: t[0] }],
+  activity: () => ["activity.list", null],
+  connectors: () => ["connectors.list", null],
+  connector: t => ["connectors.get", { id: t[0], connector_id: t[0] }],
+  spaces: () => ["spaces.list", null],
+  "space-rename": t => ["spaces.rename", { id: t[0], space_id: t[0], title: t.slice(1).join(" ") }],
+  approvals: () => ["egress.approvals", null],
+  wake: () => ["sessions.list", null],
+};
+
 async function cli(): Promise<number> {
   const cfg = loadConfig();
   let account = cfg.default;
@@ -74,12 +111,9 @@ async function cli(): Promise<number> {
     else if (cmd === "history") result = await bridge.call({ cmd: "history", account, limit: 20 });
     else if (cmd === "send") result = await bridge.call({ cmd: "send", account, text: tail.join(" "), wait: 300 });
     else if (cmd === "raw") result = await bridge.call({ cmd: "call", account, method: tail[0], body: tail[1] ? JSON.parse(tail[1]) : null });
-    else if (["feed", "goals", "ideas", "tasks", "mail", "spaces"].includes(cmd)) {
-      const methods: Record<string, string> = {
-        feed: "feed.list", goals: "goals.list", ideas: "api.idea-cards.list",
-        tasks: "tasks.list", mail: "email.threads.list", spaces: "spaces.list",
-      };
-      result = await bridge.call({ cmd: "call", account, method: methods[cmd], body: cmd === "feed" ? { limit: 20 } : null });
+    else if (cmd in COMMAND_METHODS) {
+      const [method, body] = COMMAND_METHODS[cmd](tail);
+      result = await bridge.call({ cmd: "call", account, method, body });
     } else {
       console.error("usage: origz [tui] | auth list|export [--profile x] | status | threads | history | send <text> | feed|goals|ideas|tasks|mail|spaces | raw <method> [json] | add <provider> <name> | ls   [--account <name>]");
       return 2;

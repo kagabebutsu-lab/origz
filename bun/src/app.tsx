@@ -10,13 +10,15 @@ const T = {
   muted: "#8b93a7", accent: "#7dd3fc", green: "#4ade80", yellow: "#facc15",
   red: "#f87171", violet: "#c4b5fd",
 };
-const MUSE_VIEWS = ["Chat", "Feed", "Goals", "Ideas", "Tasks", "Mail", "Files"] as const;
+const MUSE_VIEWS = ["Chat", "Feed", "Goals", "Ideas", "Tasks", "Mail", "Files", "Spaces", "Connectors"] as const;
 const POOL_VIEWS = ["Chat", "Pool", "Usage", "Accounts"] as const;
 type View = string;
 const PANEL_METHOD: Record<string, [string, any]> = {
   Feed: ["feed.list", { limit: 20 }], Goals: ["goals.list", null],
   Ideas: ["api.idea-cards.list", null], Tasks: ["tasks.list", null],
   Mail: ["email.threads.list", null],
+  Spaces: ["spaces.list", null],
+  Connectors: ["connectors.list", null],
 };
 
 interface Msg { role: string; text: string }
@@ -268,6 +270,26 @@ export function App() {
         return;
       }
       if (name === "clear") { setMsgs([]); return; }
+      if (name === "search" && rest.length) {
+        run("searching chats", async b => {
+          const res = await b.call({ cmd: "call", account, method: "chat.search", body: { query: rest.join(" ") } });
+          setMsgs(m => [...m, { role: "origz", text: JSON.stringify(res, null, 2).slice(0, 4000) }]);
+        });
+        return;
+      }
+      if (name === "export") {
+        const path = `${process.env.HOME}/origz-chat-export.md`;
+        const md = msgs.map(m => `## ${m.role}\n\n${m.text}`).join("\n\n");
+        Bun.write(path, md).then(() => setStatus(`exported to ${path}`));
+        return;
+      }
+      if (name === "approvals") {
+        run("loading approvals", async b => {
+          const res = await b.call({ cmd: "call", account, method: "egress.approvals", body: null });
+          setMsgs(m => [...m, { role: "origz", text: JSON.stringify(res, null, 2).slice(0, 4000) }]);
+        });
+        return;
+      }
       if (name === "pool") {
         if (rest[0] === "strategy" && ["round-robin", "least-used", "failover"].includes(rest[1])) {
           const state = loadPool();
@@ -392,6 +414,11 @@ export function App() {
     if (key.name === "f1") return setHelp(true);
     if (key.meta && /^[1-7]$/.test(key.name)) { const v = viewsFor(account)[Number(key.name) - 1]; if (v) openPanel(v); return; }
     if (key.ctrl && key.name === "n") return send("/new");
+    if (key.name === "f2") return send("/approvals");
+    if (key.ctrl && (key.name === "k" || key.name === "p")) {
+      setMsgs(m => [...m, { role: "origz", text: "Palette: /login /add /account /pool /new /main /threads /search <q> /export /approvals /feed /goals /ideas /tasks /mail /spaces /connectors /clear /help" }]);
+      return;
+    }
     if (key.ctrl && key.name === "y") {
       const last = [...msgs].reverse().find(m => m.role !== "you");
       if (last) {
