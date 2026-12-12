@@ -42,8 +42,17 @@ def headers(cookies, access=None):
     return h
 
 
+ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def account_dir(account):
+    if not ACCOUNT_RE.match(str(account)) or ".." in str(account):
+        raise RuntimeError(f"invalid account name {account!r}")
+    return ORIGZ_HOME / "accounts" / account
+
+
 def cookie_path(account):
-    return ORIGZ_HOME / "accounts" / account / "muse-cookies.txt"
+    return account_dir(account) / "muse-cookies.txt"
 
 
 def load_cookies(account):
@@ -126,19 +135,67 @@ def _firefox_profile_name(root, dirname):
     return None
 
 
+def _chromium_roots():
+    """(browser, profile root, keychain item) per platform."""
+    home = Path.home()
+    if sys.platform == "darwin":
+        base = home / "Library/Application Support"
+        return [("chrome", base / "Google/Chrome", "Chrome Safe Storage"),
+                ("brave", base / "BraveSoftware/Brave-Browser", "Brave Safe Storage"),
+                ("arc", base / "Arc/User Data", "Arc Safe Storage"),
+                ("edge", base / "Microsoft Edge", "Microsoft Edge Safe Storage"),
+                ("chromium", base / "Chromium", "Chromium Safe Storage")]
+    if sys.platform.startswith("linux"):
+        base = home / ".config"
+        return [("chrome", base / "google-chrome", None),
+                ("brave", base / "BraveSoftware/Brave-Browser", None),
+                ("edge", base / "microsoft-edge", None),
+                ("chromium", base / "chromium", None)]
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA", home / "AppData/Local"))
+        return [("chrome", base / "Google/Chrome/User Data", None),
+                ("brave", base / "BraveSoftware/Brave-Browser/User Data", None),
+                ("edge", base / "Microsoft/Edge/User Data", None),
+                ("chromium", base / "Chromium/User Data", None)]
+    return []
+
+
+def _chromium_key(root, item):
+    """AES key for v10 cookies. macOS: Keychain. Linux: 'peanuts' default
+    (1 PBKDF2 round). Windows: DPAPI-unwrapped Local State key (AES-GCM)."""
+    if sys.platform == "darwin":
+        import subprocess
+        pw = subprocess.run(["security", "find-generic-password", "-s", item, "-w"],
+                            capture_output=True, text=True, timeout=15)
+        if pw.returncode != 0 or not pw.stdout.strip():
+            return None
+        return hashlib.pbkdf2_hmac("sha1", pw.stdout.strip().encode(), b"saltysalt", 1003, 16)
+    if sys.platform.startswith("linux"):
+        return hashlib.pbkdf2_hmac("sha1", b"peanuts", b"saltysalt", 1, 16)
+    if sys.platform == "win32":
+        try:
+            import base64, ctypes
+            state = json.loads((root / "Local State").read_text())
+            encrypted = base64.b64decode(state["os_crypt"]["encrypted_key"])[5:]  # strip DPAPI
+            class Blob(ctypes.Structure):
+                _fields_ = [("cbData", ctypes.c_ulong), ("pbData", ctypes.POINTER(ctypes.c_char))]
+            buf = ctypes.create_string_buffer(encrypted, len(encrypted))
+            blob_in = Blob(len(encrypted), buf)
+            blob_out = Blob()
+            if not ctypes.windll.crypt32.CryptUnprotectData(
+                    ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)):
+                return None
+            return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        except Exception:
+            return None
+    return None
+
+
 def chromium_candidates():
-    if sys.platform != "darwin":
-        return []
-    browsers = [("chrome", "Google/Chrome", "Chrome Safe Storage"),
-                ("brave", "BraveSoftware/Brave-Browser", "Brave Safe Storage"),
-                ("arc", "Arc/User Data", "Arc Safe Storage"),
-                ("edge", "Microsoft Edge", "Microsoft Edge Safe Storage"),
-                ("chromium", "Chromium", "Chromium Safe Storage")]
-    base = Path.home() / "Library/Application Support"
+    browsers = _chromium_roots()
     now_us = int((time.time() + 11_644_473_600) * 1_000_000)
     out = []
-    for name, rel, item in browsers:
-        root = base / rel
+    for name, root, item in browsers:
         if not root.is_dir():
             continue
         # Real profile names live in Local State, not the folder name
@@ -166,12 +223,9 @@ def chromium_candidates():
             rows = [r for r in rows if r[3] == 0 or r[3] > now_us]
             if not any(r[1] == "hatch_sess" for r in rows):
                 continue
-            import subprocess
-            pw = subprocess.run(["security", "find-generic-password", "-s", item, "-w"],
-                                capture_output=True, text=True, timeout=15)
-            if pw.returncode != 0 or not pw.stdout.strip():
+            key = _chromium_key(root, item)
+            if not key:
                 continue
-            key = hashlib.pbkdf2_hmac("sha1", pw.stdout.strip().encode(), b"saltysalt", 1003, 16)
             parts = []
             for host, cname, encrypted, _ in rows:
                 value = _decrypt_chromium(encrypted, key, host)
@@ -196,6 +250,13 @@ def _decrypt_chromium(encrypted, key, host):
         except ImportError:
             return None
     data = encrypted[3:]
+    if sys.platform == "win32" and len(key) == 32:
+        try:
+            nonce, ciphertext = data[:12], data[12:-16]
+            tag = data[-16:]
+            return AES.new(key, AES.MODE_GCM, nonce=nonce).decrypt_and_verify(ciphertext, tag).decode()
+        except Exception:
+            return None
     plain = AES.new(key, AES.MODE_CBC, b" " * 16).decrypt(data)
     plain = plain[:-plain[-1]] if plain else plain
     digest = hashlib.sha256(host.encode()).digest()
@@ -290,6 +351,9 @@ class Gateway:
         for k, v in params.items():
             path = path.replace("{*" + k + "}", urllib.parse.quote(str(v).lstrip("/"), safe="/"))
             path = path.replace("{" + k + "}", urllib.parse.quote(str(v), safe=""))
+        if "{" in path:
+            missing = re.findall(r"\{\*?(\w+)\}", path)
+            raise RuntimeError(f"{method} missing parameter(s): {', '.join(missing)}")
         if route["http"] == "GET" and isinstance(body, dict):
             query = {**body, **(query or {})}; body = None
         if query:
@@ -336,7 +400,10 @@ class Gateway:
             elif sf.HasField("reset"):
                 raise RuntimeError(f"{method} reset: {sf.reset.reason}")
         if status is None or not (200 <= status < 300):
-            raise RuntimeError(f"{method} -> {status}: {b''.join(err)[:300]!r}")
+            detail = b"".join(err)[:300].decode(errors="replace")
+            if "email_not_enabled" in detail:
+                raise RuntimeError("Muse Mail is not enabled for this account yet")
+            raise RuntimeError(f"{method} -> {status}: {detail}")
         data = b"".join(chunks)
         if not data:
             return {}
@@ -402,9 +469,17 @@ def is_reply(e, baseline):
     return not reply_to or reply_to != e.get("id")
 
 
+_stdout_lock = threading.Lock()
+
+
+def _emit(payload):
+    with _stdout_lock:
+        sys.stdout.write(json.dumps(payload) + "\n")
+        sys.stdout.flush()
+
+
 def progress(step):
-    sys.stdout.write(json.dumps({"event": "progress", "step": step}) + "\n")
-    sys.stdout.flush()
+    _emit({"event": "progress", "step": step})
 
 
 def send(account, text, thread, wait):
@@ -455,72 +530,155 @@ def send(account, text, thread, wait):
     return {"reply": None, "note": f"no reply within {wait}s (message was sent)"}
 
 
+GEMINI_COOKIES = {"__Secure-1PSID", "__Secure-1PSIDTS", "__Secure-1PSIDCC",
+                  "SID", "HSID", "SSID", "APISID", "SAPISID",
+                  "__Secure-3PSID", "__Secure-3PSIDTS", "NID"}
+
+
+def _firefox_google_candidates():
+    home = Path.home()
+    roots = [home / "Library/Application Support/Firefox/Profiles", home / ".mozilla/firefox",
+             home / "snap/firefox/common/.mozilla/firefox",
+             home / ".var/app/org.mozilla.firefox/.mozilla/firefox"]
+    if os.environ.get("APPDATA"):
+        roots.append(Path(os.environ["APPDATA"]) / "Mozilla/Firefox/Profiles")
+    out, now_ms = [], int(time.time() * 1000)
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for profile in sorted(root.iterdir()):
+            db = profile / "cookies.sqlite"
+            if not db.exists():
+                continue
+            try:
+                tmp = _copy_db(db)
+                conn = sqlite3.connect(tmp)
+                rows = conn.execute(
+                    "SELECT name,value,expiry FROM moz_cookies WHERE host LIKE '%google.com' AND originAttributes=''").fetchall()
+                conn.close(); os.unlink(tmp)
+            except Exception:
+                continue
+            parts = []
+            for name, value, expiry in rows:
+                exp_ms = expiry if expiry > 10_000_000_000 else expiry * 1000
+                if name not in GEMINI_COOKIES or not value or (0 < exp_ms < now_ms):
+                    continue
+                parts.append(f"{name}={value}")
+            if any(part.startswith("__Secure-1PSID=") for part in parts):
+                display = _firefox_profile_name(root, profile.name)
+                label = f"{display} ({profile.name})" if display else profile.name
+                out.append({"browser": "firefox", "profile": label,
+                            "cookies": "; ".join(parts), "expiry_ms": 0})
+    return out
+
+
 def gemini_candidates():
     """Browser profiles with a Google session (for Gemini web)."""
-    out = []
-    for c in firefox_candidates():
-        pass
-    # Reuse chromium scan but for google.com cookies: piggyback on the
-    # muse candidate machinery by scanning profiles for __Secure-1PSID.
-    import subprocess
-    if sys.platform == "darwin":
-        base = Path.home() / "Library/Application Support"
-        browsers = [("brave", "BraveSoftware/Brave-Browser", "Brave Safe Storage"),
-                    ("chrome", "Google/Chrome", "Chrome Safe Storage"),
-                    ("arc", "Arc/User Data", "Arc Safe Storage"),
-                    ("edge", "Microsoft Edge", "Microsoft Edge Safe Storage")]
-        now_us = int((time.time() + 11_644_473_600) * 1_000_000)
-        for name, rel, item in browsers:
-            root = base / rel
-            if not root.is_dir():
+    out = _firefox_google_candidates()
+    now_us = int((time.time() + 11_644_473_600) * 1_000_000)
+    for name, root, item in _chromium_roots():
+        if not root.is_dir():
+            continue
+        profile_names = {}
+        try:
+            state = json.loads((root / "Local State").read_text())
+            for dirname, info in state.get("profile", {}).get("info_cache", {}).items():
+                if info.get("name"):
+                    profile_names[dirname] = info["name"]
+        except Exception:
+            pass
+        for profile in sorted(p for p in root.iterdir() if p.is_dir()):
+            db = next((profile / r for r in ("Network/Cookies", "Cookies") if (profile / r).exists()), None)
+            if not db:
                 continue
-            profile_names = {}
             try:
-                state = json.loads((root / "Local State").read_text())
-                for dirname, info in state.get("profile", {}).get("info_cache", {}).items():
-                    if info.get("name"):
-                        profile_names[dirname] = info["name"]
+                tmp = _copy_db(db)
+                conn = sqlite3.connect(tmp)
+                rows = conn.execute(
+                    "SELECT host_key,name,encrypted_value,expires_utc FROM cookies WHERE host_key LIKE '%google.com'").fetchall()
+                conn.close(); os.unlink(tmp)
             except Exception:
-                pass
-            for profile in sorted(p for p in root.iterdir() if p.is_dir()):
-                db = next((profile / r for r in ("Network/Cookies", "Cookies") if (profile / r).exists()), None)
-                if not db:
+                continue
+            rows = [r for r in rows if r[3] == 0 or r[3] > now_us]
+            if not any(r[1] == "__Secure-1PSID" for r in rows):
+                continue
+            key = _chromium_key(root, item)
+            if not key:
+                continue
+            parts = []
+            for host, cname, encrypted, _ in rows:
+                if cname not in GEMINI_COOKIES:
                     continue
-                try:
-                    tmp = _copy_db(db)
-                    conn = sqlite3.connect(tmp)
-                    rows = conn.execute(
-                        "SELECT host_key,name,encrypted_value,expires_utc FROM cookies WHERE host_key LIKE '%google.com'").fetchall()
-                    conn.close(); os.unlink(tmp)
-                except Exception:
-                    continue
-                rows = [r for r in rows if r[3] == 0 or r[3] > now_us]
-                if not any(r[1] == "__Secure-1PSID" for r in rows):
-                    continue
-                pw = subprocess.run(["security", "find-generic-password", "-s", item, "-w"],
-                                    capture_output=True, text=True, timeout=15)
-                if pw.returncode != 0 or not pw.stdout.strip():
-                    continue
-                key = hashlib.pbkdf2_hmac("sha1", pw.stdout.strip().encode(), b"saltysalt", 1003, 16)
-                parts = []
-                for host, cname, encrypted, _ in rows:
-                    value = _decrypt_chromium(encrypted, key, host)
-                    if value:
-                        parts.append(f"{cname}={value}")
-                if any(p.startswith("__Secure-1PSID=") for p in parts):
-                    display = profile_names.get(profile.name)
-                    label = f"{display} ({profile.name})" if display else profile.name
-                    out.append({"browser": name, "profile": label,
-                                "cookies": "; ".join(parts), "expiry_ms": 0})
-    return out
+                value = _decrypt_chromium(encrypted, key, host)
+                if value:
+                    parts.append(f"{cname}={value}")
+            if any(part.startswith("__Secure-1PSID=") for part in parts):
+                display = profile_names.get(profile.name)
+                label = f"{display} ({profile.name})" if display else profile.name
+                out.append({"browser": name, "profile": label,
+                            "cookies": "; ".join(parts), "expiry_ms": 0})
+    # Dedupe identical Google sessions across profiles.
+    seen, deduped = set(), []
+    for c in out:
+        marker = next((x for x in c["cookies"].split("; ") if x.startswith("__Secure-1PSID=")), c["cookies"])
+        if marker not in seen:
+            seen.add(marker); deduped.append(c)
+    return deduped
+
+
+def parse_gemini_reply(text):
+    """StreamGenerate body: )]}' then length-prefixed JSON lines. Parse per
+    line (never regex) so ']]' inside the reply cannot truncate it."""
+    best = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("[["):
+            continue
+        try:
+            frame = json.loads(line)
+            inner = json.loads(frame[0][2])
+            candidate = inner[4][0][1][0]
+            if isinstance(candidate, str) and len(candidate) > len(best):
+                best = candidate
+        except Exception:
+            continue
+    return best
+
+
+def _refresh_gemini_cookies(cookie_file, cookies, response):
+    """Persist rotated Google session cookies from Set-Cookie headers."""
+    try:
+        jar = {}
+        for part in cookies.split(";"):
+            if "=" in part:
+                k, v = part.strip().split("=", 1)
+                jar[k] = v
+        headers = response.headers
+        raw = []
+        if hasattr(headers, "get_list"):
+            raw = headers.get_list("set-cookie") or []
+        elif headers.get("set-cookie"):
+            raw = [headers.get("set-cookie")]
+        changed = False
+        for header in raw:
+            first = header.split(";", 1)[0]
+            if "=" in first:
+                k, v = first.strip().split("=", 1)
+                if k in GEMINI_COOKIES and v and jar.get(k) != v:
+                    jar[k] = v; changed = True
+        if changed:
+            cookie_file.write_text("; ".join(f"{k}={v}" for k, v in jar.items()))
+            os.chmod(cookie_file, 0o600)
+    except Exception:
+        pass
 
 
 def gemini_send(account, text):
     """Gemini web chat using the extracted Google session cookies."""
     rq, *_ = deps()
-    cookie_file = ORIGZ_HOME / "accounts" / account / "gemini-cookies.txt"
+    cookie_file = account_dir(account) / "gemini-cookies.txt"
     if not cookie_file.exists():
-        raise RuntimeError(f"no Gemini login for {account} — Ctrl+L and pick a Brave/Chrome profile")
+        raise RuntimeError(f"no Gemini login for {account} — Ctrl+L and pick a browser profile signed in to Google")
     cookies = cookie_file.read_text().strip()
     h = {"User-Agent": UA, "Cookie": cookies, "Referer": "https://gemini.google.com/"}
     r = rq.get("https://gemini.google.com/app", headers=h, impersonate="chrome", timeout=20)
@@ -537,18 +695,10 @@ def gemini_send(account, text):
         data={"at": at, "f.req": payload}, impersonate="chrome", timeout=120)
     if r.status_code != 200:
         raise RuntimeError(f"Gemini StreamGenerate -> {r.status_code}")
-    # Response: )]}' then length-prefixed JSON frames; longest text wins.
-    best = ""
-    for frame in re.findall(r'\[\["wrb\.fr".*?\]\]', r.text, re.S):
-        try:
-            inner = json.loads(json.loads(frame)[0][2])
-            candidate = inner[4][0][1][0]
-            if len(candidate) > len(best):
-                best = candidate
-        except Exception:
-            continue
+    _refresh_gemini_cookies(cookie_file, cookies, r)
+    best = parse_gemini_reply(r.text)
     if not best:
-        raise RuntimeError("Gemini reply could not be parsed")
+        raise RuntimeError("Gemini reply could not be parsed — Google may have changed the web endpoint; try Ctrl+L to refresh the session")
     return {"reply": best}
 
 
@@ -559,7 +709,7 @@ def handle(req):
                 for i, c in enumerate(gemini_candidates())]
     if cmd == "gemini_use_candidate":
         c = gemini_candidates()[req["index"]]
-        path = ORIGZ_HOME / "accounts" / account / "gemini-cookies.txt"
+        path = account_dir(account) / "gemini-cookies.txt"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(c["cookies"]); os.chmod(path, 0o600)
         return {"source": f"{c['browser']} · {c['profile']}"}
@@ -603,18 +753,28 @@ def handle(req):
     raise RuntimeError(f"unknown cmd {cmd}")
 
 
+def _serve(req):
+    try:
+        result = {"id": req.get("id"), "ok": True, "result": handle(req)}
+    except Exception as e:
+        if req.get("cmd") not in ("candidates", "gemini_candidates"):
+            GATEWAYS.pop(req.get("account", "muse-office"), None)
+        result = {"id": req.get("id"), "ok": False, "error": str(e)}
+    _emit(result)
+
+
 def main():
+    # One thread per request: a long chat send must not block panel loads.
+    # Each gateway still serializes its own calls with its lock, and the
+    # send poll loop releases it between history checks.
     for line in sys.stdin:
         if not line.strip():
             continue
-        req = json.loads(line)
         try:
-            result = {"id": req.get("id"), "ok": True, "result": handle(req)}
-        except Exception as e:
-            GATEWAYS.pop(req.get("account", "muse-office"), None)
-            result = {"id": req.get("id"), "ok": False, "error": str(e)}
-        sys.stdout.write(json.dumps(result) + "\n")
-        sys.stdout.flush()
+            req = json.loads(line)
+        except Exception:
+            continue
+        threading.Thread(target=_serve, args=(req,), daemon=True).start()
 
 
 if __name__ == "__main__":

@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { Bridge, ORIGZ_HOME, ensureBridgeDeps, hasLogin, loadConfig } from "./bridge";
-import { poolStatus } from "./pool";
+import { Bridge, ORIGZ_HOME, ensureBridgeDeps, hasLogin, loadConfig, loginState } from "./bridge";
+import { countItems } from "./panel";
+import { poolSend, poolStatus } from "./pool";
 
 interface Check { name: string; ok: boolean; detail: string }
 
@@ -15,7 +16,8 @@ export async function doctor(): Promise<number> {
 
   add("bun runtime", true, Bun.version);
   const py = Bun.spawnSync(["python3", "--version"]);
-  add("python3", py.exitCode === 0, py.stdout.toString().trim() || "not found");
+  add("python3", py.exitCode === 0,
+    (py.stdout.toString() || py.stderr.toString()).trim() || "not found");
 
   try {
     await ensureBridgeDeps(s => console.log(`  ${s}`));
@@ -26,9 +28,12 @@ export async function doctor(): Promise<number> {
 
   const cfg = loadConfig();
   add("accounts", cfg.accounts.length > 0,
-    cfg.accounts.map(a => `${a.name} (${a.provider})`).join(", ") || "none");
+    cfg.accounts.map(a => `${a.name} (${a.provider}, ${loginState(a)})`).join(", ") || "none");
+  add("default account", cfg.accounts.some(a => a.name === cfg.default),
+    cfg.default);
 
   const bridge = new Bridge();
+  const museVms = new Map<string, string>();
   try {
     const candidates = await bridge.call({ cmd: "candidates", account: cfg.default }, 60_000);
     add("browser profiles (muse)", candidates.length > 0,
@@ -43,7 +48,7 @@ export async function doctor(): Promise<number> {
     add("browser profiles (gemini)", gemini.length > 0,
       gemini.length
         ? gemini.map((c: any) => `${c.browser} · ${c.profile}`).join(" | ")
-        : "no Google session in Brave/Chrome profiles");
+        : "no Google session in any browser profile");
   } catch (e: any) {
     add("browser profiles (gemini)", false, e.message);
   }
@@ -56,30 +61,61 @@ export async function doctor(): Promise<number> {
       }
       try {
         const status = await bridge.call({ cmd: "status", account: account.name }, 60_000);
+        museVms.set(account.name, status.vm_id);
         add(`muse gateway ${account.name}`, true,
           `vm ${status.vm_id}, ${status.sessions.length} sessions`);
         const threads = await bridge.call({ cmd: "threads", account: account.name }, 60_000);
         add(`muse threads ${account.name}`, true, `${threads.length} side chats`);
         const feed = await bridge.call(
           { cmd: "call", account: account.name, method: "feed.list", body: { limit: 3 } }, 60_000);
-        add(`muse feed ${account.name}`, true,
-          `${(feed.units ?? feed.data ?? []).length} units`);
+        add(`muse feed ${account.name}`, true, `${countItems(feed)} units`);
       } catch (e: any) {
         add(`muse gateway ${account.name}`, false, e.message);
       }
     }
     if (account.provider === "gemini-browser") {
       const saved = existsSync(join(ORIGZ_HOME, "accounts", account.name, "gemini-cookies.txt"));
-      add(`gemini login ${account.name}`, saved,
-        saved ? "session saved" : "no saved session — Ctrl+L in origz");
+      if (!saved) {
+        add(`gemini login ${account.name}`, false, "no saved session — Ctrl+L in origz");
+      } else {
+        try {
+          const res = await bridge.call(
+            { cmd: "gemini_send", account: account.name, text: "Reply with exactly: OK" }, 150_000);
+          add(`gemini login ${account.name}`, /ok/i.test(res.reply), res.reply.slice(0, 60));
+        } catch (e: any) {
+          add(`gemini login ${account.name}`, false, e.message.slice(0, 160));
+        }
+      }
     }
-    if (["claude", "gemini", "copilot"].includes(account.provider)) {
+    if (["claude", "gemini", "copilot", "codex"].includes(account.provider)) {
       const bin = Bun.spawnSync(["which", account.provider]);
-      add(`${account.provider} CLI (${account.name})`, bin.exitCode === 0,
-        bin.exitCode === 0 ? bin.stdout.toString().trim() : "not installed");
+      if (bin.exitCode !== 0) {
+        add(`${account.provider} CLI (${account.name})`, false,
+          "not installed — install the vendor CLI first");
+      } else {
+        // Real login probe: a one-word prompt, pinned to this account,
+        // ignoring cooldown marks so a fresh login is verified at once.
+        try {
+          const res = await poolSend(account.provider, "Reply with exactly: OK",
+            { pinned: account.name, force: true, timeoutMs: 90_000 });
+          add(`${account.provider} login (${account.name})`, /ok/i.test(res.text),
+            res.text.slice(0, 60));
+        } catch (e: any) {
+          add(`${account.provider} login (${account.name})`, false,
+            `not logged in or failing: ${e.message.slice(0, 140)} — origz login ${account.name}`);
+        }
+      }
     }
   }
   bridge.close();
+
+  const vmOwners = new Map<string, string[]>();
+  for (const [name, vm] of museVms) vmOwners.set(vm, [...(vmOwners.get(vm) ?? []), name]);
+  for (const [vm, owners] of vmOwners) {
+    if (owners.length > 1)
+      add("duplicate muse accounts", false,
+        `${owners.join(", ")} share VM ${vm} — same Muse account in multiple slots`);
+  }
 
   console.log("\npool:");
   for (const line of poolStatus()) console.log(`  ${line}`);
