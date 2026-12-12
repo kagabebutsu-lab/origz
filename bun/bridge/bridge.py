@@ -104,9 +104,26 @@ def firefox_candidates():
                     hatch_exp = exp_ms
                 parts.append(f"{name}={value}")
             if hatch_exp:
-                out.append({"browser": "firefox", "profile": profile.name,
+                display = _firefox_profile_name(root, profile.name)
+                label = f"{display} ({profile.name})" if display else profile.name
+                out.append({"browser": "firefox", "profile": label,
                             "cookies": "; ".join(parts), "expiry_ms": hatch_exp})
     return out
+
+
+def _firefox_profile_name(root, dirname):
+    """profiles.ini maps Path=<dir> to Name=<display name>."""
+    for ini in (root / "profiles.ini", root.parent / "profiles.ini"):
+        try:
+            name = None
+            for line in ini.read_text().splitlines():
+                if line.startswith("Name="):
+                    name = line[5:].strip()
+                elif line.startswith("Path=") and line[5:].strip().endswith(dirname):
+                    return name
+        except Exception:
+            continue
+    return None
 
 
 def chromium_candidates():
@@ -124,6 +141,16 @@ def chromium_candidates():
         root = base / rel
         if not root.is_dir():
             continue
+        # Real profile names live in Local State, not the folder name
+        # (folders are just "Default", "Profile 1", ...).
+        profile_names = {}
+        try:
+            state = json.loads((root / "Local State").read_text())
+            for dirname, info in state.get("profile", {}).get("info_cache", {}).items():
+                if info.get("name"):
+                    profile_names[dirname] = info["name"]
+        except Exception:
+            pass
         for profile in sorted(p for p in root.iterdir() if p.is_dir()):
             db = next((profile / r for r in ("Network/Cookies", "Cookies") if (profile / r).exists()), None)
             if not db:
@@ -151,7 +178,9 @@ def chromium_candidates():
                 if value:
                     parts.append(f"{cname}={value}")
             if any(p.startswith("hatch_sess=") for p in parts):
-                out.append({"browser": name, "profile": profile.name,
+                display = profile_names.get(profile.name)
+                label = f"{display} ({profile.name})" if display else profile.name
+                out.append({"browser": name, "profile": label,
                             "cookies": "; ".join(parts), "expiry_ms": 0})
     return out
 
