@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 description = "One CLI for all AI agent accounts: Claude, Copilot, Muse, Codex, and pi providers"
-repository = "https://github.com/USER/origz"
+repository = "https://github.com/kagabebutsu-lab/origz"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

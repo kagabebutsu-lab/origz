@@ -69,8 +69,8 @@ origz guard scan message.txt   # prompt-injection pattern scan
 ## Vim
 
 ```vim
-Plug 'USER/origz'
-" lazy.nvim: { 'USER/origz', cmd = { 'Origz', 'OrigzExec' } }
+Plug 'kagabebutsu-lab/origz'
+" lazy.nvim: { 'kagabebutsu-lab/origz', cmd = { 'Origz', 'OrigzExec' } }
 ```
 
 `:Origz [account]`, `:OrigzAccounts`, `:'<,'>OrigzExec [account] prompt`,
