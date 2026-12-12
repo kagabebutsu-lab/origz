@@ -10,12 +10,21 @@ there is no account limit in the code.
 ## Install
 
 ```sh
-cargo install --path .        # from this repo
-# or: GitHub Releases / Homebrew tap / cargo binstall origz (see PLAN.md §8)
+curl -fsSL https://raw.githubusercontent.com/kagabebutsu-lab/origz/main/install.sh | sh
 ```
 
-Vendor CLIs are not bundled; `origz doctor` reports how to install them.
-Native (pi) accounts need Node >= 22.19.
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/kagabebutsu-lab/origz/main/install.ps1 | iex
+```
+
+The installer downloads the prebuilt binary for your platform from
+GitHub Releases, verifies its SHA-256 checksum, and installs to
+`~/.local/bin` (override with `ORIGZ_INSTALL_DIR`, pin a version with
+`ORIGZ_VERSION=v0.1.0`). No prebuilt binary for your platform? It falls
+back to `cargo install --git`. Vendor CLIs (claude, codex, copilot,
+muse, pi) are not bundled; `origz doctor` tells you what is missing.
 
 ## Use
 
@@ -26,7 +35,8 @@ origz add muse --name muse-private
 origz add copilot --name gh --runtime native
 origz add anthropic --name api-sonnet --runtime native
 
-origz                 # account picker -> run -> back to picker
+origz                 # full-screen TUI (chat first)
+origz tui             # same, explicit
 origz main            # launch directly (exec on Unix)
 origz main -- --help  # forward arguments
 origz ls              # accounts + usage summary
@@ -45,6 +55,25 @@ origz update --tools
 In native mode, `/account <name>` inside pi switches accounts and
 continues the same shared session. `/guard [read-only|workspace-write|
 full-access]` sets the deterministic guard mode (default workspace-write).
+
+## TUI
+
+`origz` in a terminal opens a full-screen cockpit — the multi-account
+layer the vendor TUIs (OpenCode, Claude Code, Copilot) don't have:
+
+- **Chat** first: the Muse session runs on your current muse.ai
+  account (the `muse-office` slot); type a prompt, Enter sends it to the
+  selected account. `Ctrl+P` switches account from anywhere.
+- **Dashboard / Accounts**: every account with provider, runtime,
+  readiness, sessions, tokens and cost bars; detail panel with recent
+  sessions and provider health. `Enter` launches, `l` logs in, `d` sets
+  default, `/` filters, mouse click selects.
+- **History**: cross-account sessions, `Enter` resumes in the account
+  that owns the session. **Skills** and **Doctor** views included.
+- Launching suspends the TUI and gives the vendor CLI the terminal;
+  when it exits you land back in origz with usage/history refreshed.
+- Keys: `1`-`6`/`Tab` views, `j`/`k` move, `?` help, `q` quit.
+  Non-terminal output falls back to the plain picker.
 
 ## Multi-agent team runs
 

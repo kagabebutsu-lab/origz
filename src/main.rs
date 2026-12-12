@@ -5,6 +5,7 @@ mod run;
 mod skills;
 mod store;
 mod team;
+mod tui;
 mod usage;
 
 use clap::{Parser, Subcommand};
@@ -33,6 +34,8 @@ enum Cmd {
         #[arg(long)]
         dir: Option<String>,
     },
+    /// Full-screen TUI (default when run in a terminal)
+    Tui,
     /// List accounts with usage summary
     Ls,
     /// Set the default account
@@ -136,6 +139,7 @@ fn main() -> ExitCode {
     // `origz <account> [-- args...]` direct launch, before clap sees it.
     let known = [
         "add",
+        "tui",
         "ls",
         "use",
         "rm",
@@ -193,10 +197,50 @@ fn finish(r: io::Result<i32>) -> ExitCode {
     }
 }
 
+pub fn login_account(cfg: &Config, account: &str) -> io::Result<i32> {
+    let acct = cfg.accounts.get(account).cloned().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, format!("no account '{account}'"))
+    })?;
+    let p = providers::effective_provider(&acct)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown provider"))?;
+    if providers::which(p.bin).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("'{}' is not installed; install: {}", p.bin, p.install),
+        ));
+    }
+    let args: Vec<String> = match p.login {
+        Some(login) => login.iter().map(|s| s.to_string()).collect(),
+        None => Vec::new(),
+    };
+    println!(
+        "logging in {account} ({}, {}) with isolated dir {}",
+        acct.provider,
+        acct.runtime,
+        store::account_dir(account, &acct).display()
+    );
+    run::run_account(cfg, account, &args, false)
+}
+
+pub fn resume_entry(cfg: &Config, e: &history::Entry) -> io::Result<i32> {
+    let account = cfg
+        .accounts
+        .get(&e.account)
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "source account gone"))?;
+    let p = providers::effective_provider(&account)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown provider"))?;
+    let make = p
+        .resume
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "provider has no resume"))?;
+    run::run_account(cfg, &e.account, &make(&e.id), false)
+}
+
 fn dispatch(cli: Cli) -> io::Result<i32> {
     let mut cfg: Config = store::load()?;
     match cli.command {
-        None => run::picker(&cfg),
+        None => tui::run(&cfg),
+        Some(Cmd::Tui) => tui::run(&cfg),
         Some(Cmd::Add {
             provider,
             name,
@@ -332,30 +376,7 @@ fn dispatch(cli: Cli) -> io::Result<i32> {
             println!("removed {account}");
             Ok(0)
         }
-        Some(Cmd::Login { account }) => {
-            let acct = cfg.accounts.get(&account).cloned().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, format!("no account '{account}'"))
-            })?;
-            let p = providers::effective_provider(&acct)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown provider"))?;
-            if providers::which(p.bin).is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("'{}' is not installed; install: {}", p.bin, p.install),
-                ));
-            }
-            let args: Vec<String> = match p.login {
-                Some(login) => login.iter().map(|s| s.to_string()).collect(),
-                None => Vec::new(),
-            };
-            println!(
-                "logging in {account} ({}, {}) with isolated dir {}",
-                acct.provider,
-                acct.runtime,
-                store::account_dir(&account, &acct).display()
-            );
-            run::run_account(&cfg, &account, &args, false)
-        }
+        Some(Cmd::Login { account }) => login_account(&cfg, &account),
         Some(Cmd::Exec {
             account,
             prompt,
@@ -413,7 +434,7 @@ fn dispatch(cli: Cli) -> io::Result<i32> {
             let make = p.resume.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::Unsupported, "provider has no resume")
             })?;
-            run::run_account(&cfg, &e.account, &make(&e.id), true)
+            run::run_account(&cfg, &e.account, &make(&e.id), false)
         }
         Some(Cmd::Skill { cmd }) => match cmd {
             SkillCmd::Add { source } => {
