@@ -4,6 +4,7 @@ import { createRoot } from "@opentui/react";
 import { App } from "./app";
 import { Bridge, ensureBridgeDeps, loadConfig, saveConfig } from "./bridge";
 import { loadPool, poolSend, poolStatus, savePool } from "./pool";
+import { doctor } from "./doctor";
 
 const args = process.argv.slice(2);
 
@@ -28,6 +29,7 @@ async function cli(): Promise<number> {
     for (const a of cfg.accounts) console.log(`${a.name === cfg.default ? "*" : " "} ${a.name}\t${a.provider}`);
     return 0;
   }
+  if (cmd === "doctor" || cmd === "selftest") return doctor();
   if (cmd === "pool") {
     if (tail[0] === "status" || !tail[0]) { console.log(poolStatus().join("\n")); return 0; }
     if (tail[0] === "strategy") {
