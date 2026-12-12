@@ -23,15 +23,38 @@ interface Msg { role: string; text: string }
 interface Thread { id: string; title: string; pinned: boolean }
 interface Candidate { index: number; browser: string; profile: string; expiry_ms: number }
 
-function summarize(value: any): string[] {
+interface PanelItem { title: string; meta: string; body: string }
+
+function pick(obj: any, keys: string[]): string {
+  for (const k of keys) {
+    const v = obj?.[k];
+    if (typeof v === "string" && v.trim()) return v.trim();
+    if (typeof v === "number") return String(v);
+  }
+  return "";
+}
+
+function summarize(value: any): PanelItem[] {
   const list = value?.units ?? value?.goals ?? value?.cards ?? value?.ideas ??
-    value?.schedules ?? value?.threads ?? value?.data ?? (Array.isArray(value) ? value : null);
-  if (!Array.isArray(list)) return JSON.stringify(value, null, 2).split("\n").slice(0, 60);
-  if (!list.length) return ["(empty)"];
+    value?.schedules ?? value?.threads ?? value?.sessions ?? value?.spaces ??
+    value?.data ?? (Array.isArray(value) ? value : null);
+  if (!Array.isArray(list)) {
+    const text = pick(value, ["title", "name", "summary", "status"]) || "Nothing here yet.";
+    return [{ title: text, meta: "", body: pick(value, ["description", "body", "detail"]) }];
+  }
+  if (!list.length) return [{ title: "(empty)", meta: "", body: "No items returned." }];
   return list.slice(0, 50).map((item: any) => {
-    const title = item.title ?? item.name ?? item.subject ?? item.id ?? "item";
-    const extra = item.status ?? item.cadence ?? item.summary ?? item.snippet ?? "";
-    return `• ${title}${extra ? ` — ${String(extra).slice(0, 90)}` : ""}`;
+    const nested = item.unit ?? item.card ?? item.goal ?? item.idea ?? item;
+    const title = pick(nested, ["title", "name", "subject", "headline", "label"]) ||
+      pick(item, ["title", "name"]) || "Untitled";
+    const when = pick(nested, ["published_at", "created_at", "updated_at", "date", "cadence", "schedule"]);
+    const status = pick(nested, ["status", "state", "kind", "type", "source"]);
+    const body = pick(nested, ["summary", "snippet", "description", "body", "text", "preview", "detail"]);
+    return {
+      title: title.slice(0, 110),
+      meta: [status, when ? when.slice(0, 16).replace("T", " ") : ""].filter(Boolean).join(" · "),
+      body: body.slice(0, 280),
+    };
   });
 }
 
@@ -58,11 +81,12 @@ export function App() {
   const [activeThread, setActiveThread] = useState<string | null>(null);
   const [sidebarFocus, setSidebarFocus] = useState(false);
   const [threadSel, setThreadSel] = useState(0);
-  const [panelLines, setPanelLines] = useState<string[]>([]);
+  const [panelLines, setPanelLines] = useState<PanelItem[]>([]);
   const [picker, setPicker] = useState<Candidate[] | null>(null);
   const [pickerSel, setPickerSel] = useState(0);
   const [help, setHelp] = useState(false);
   const bridgeRef = useRef<Bridge | null>(null);
+  const taRef = useRef<any>(null);
   const busySince = useRef(0);
   const [, setTick] = useState(0);
 
@@ -94,15 +118,19 @@ export function App() {
   const openPanel = useCallback((v: View) => {
     setView(v);
     if (v === "Chat") return;
-    if (v === "Pool" || v === "Usage") { setPanelLines(poolStatus()); return; }
+    if (v === "Pool" || v === "Usage") { setPanelLines(poolStatus().map(line => ({ title: line, meta: "", body: "" }))); return; }
     if (v === "Accounts") {
       setPanelLines(cfg.accounts.map(a => {
         const pct = usagePercent(a.provider, a.name);
-        return `${a.name === account ? "●" : "○"} ${a.name} · ${a.provider} · ${bar(pct)} ${pct}%`;
+        return {
+          title: `${a.name === account ? "●" : "○"} ${a.name}`,
+          meta: a.provider,
+          body: `${bar(pct)} ${pct}% of ${a.provider} pool sends`,
+        };
       }));
       return;
     }
-    if (v === "Files") { setPanelLines(["Files arrive in chat replies; ask Muse to list them."]); return; }
+    if (v === "Files") { setPanelLines([{ title: "Files", meta: "", body: "Files arrive in chat replies; ask Muse to list them." }]); return; }
     run(`loading ${v}`, async b => {
       const [method, body] = PANEL_METHOD[v];
       setPanelLines(summarize(await b.call({ cmd: "call", account, method, body })));
@@ -393,7 +421,7 @@ export function App() {
                 {busy && <text fg={T.yellow}>◐ {busy}… {elapsed}s</text>}
               </scrollbox>
               <box height={Math.min(8, 2 + input.split("\n").length)} border borderColor={sidebarFocus ? T.border : T.accent} backgroundColor={T.panel} paddingX={1}>
-                <textarea value={input} onContentChange={(c: any) => setInput(c?.plainText ?? String(c ?? ""))}
+                <textarea ref={taRef} onContentChange={() => setInput(taRef.current?.plainText ?? "")}
                        focused={!sidebarFocus && !picker && !help && !accountPicker}
                        placeholder="Ketik prompt… Enter kirim · Shift+Enter baris baru · /help · Ctrl+L login · Ctrl+A akun"
                        keyBindings={[
@@ -402,13 +430,22 @@ export function App() {
                          { name: "return", meta: true, action: "newline" },
                          { name: "j", ctrl: true, action: "newline" },
                        ]}
-                       onSubmit={() => { if (input.trim()) { send(input); setInput(""); } }} />
+                       onSubmit={() => {
+                         const value = taRef.current?.plainText ?? input;
+                         if (value.trim()) { send(value); taRef.current?.setText(""); setInput(""); }
+                       }} />
               </box>
             </>
           ) : (
             <scrollbox flexGrow={1} minHeight={0} border borderColor={T.border} backgroundColor={T.panel} paddingX={1} title={view}>
               {busy && <text fg={T.yellow}>◐ {busy}… {elapsed}s</text>}
-              {panelLines.map((line, i) => <text key={i} fg={T.text} wrapMode="word">{line}</text>)}
+              {panelLines.map((item, i) => (
+                <box key={i} flexDirection="column" border borderColor={T.border} paddingX={1} marginBottom={1}>
+                  <text fg={T.accent} attributes={TextAttributes.BOLD} wrapMode="word">{item.title}</text>
+                  {item.meta ? <text fg={T.muted}>{item.meta}</text> : null}
+                  {item.body ? <Markdown text={item.body} /> : null}
+                </box>
+              ))}
             </scrollbox>
           )}
         </box>
