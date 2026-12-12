@@ -97,7 +97,7 @@ pub static PROVIDERS: &[Provider] = &[
                 ("TBH_CREDENTIAL_BACKEND", OsString::from("file")),
             ]
         },
-        unset: &["META_API_KEY"],
+        unset: &["META_API_KEY", "MODEL_API_KEY"],
         login: Some(&["login"]),
         exec: Some(|p, json| {
             let mut a = vec!["exec".into()];
