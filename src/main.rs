@@ -270,7 +270,7 @@ pub fn login_account(cfg: &Config, account: &str) -> io::Result<i32> {
         .accounts
         .get(account)
         .map(|a| a.provider == "muse")
-        .unwrap_or(false)
+        .unwrap_or(account.contains("muse"))
     {
         // The muse module talks to the personal muse.ai agent: login is
         // importing the browser session, like nikships/muse-cli.

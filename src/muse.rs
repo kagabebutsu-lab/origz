@@ -384,7 +384,15 @@ pub fn auth_export(account: &str, browser: &str) -> io::Result<i32> {
     let found = match browser {
         "firefox" => export_firefox(),
         "chrome" | "brave" | "arc" | "edge" | "chromium" => export_chromium(Some(browser)),
-        _ => export_chromium(None).or_else(export_firefox),
+        _ => {
+            // Firefox first: plain cookies, no keychain prompt (muse-cli's
+            // easiest route). Chromium on macOS needs Safe Storage approval.
+            eprintln!("looking for a muse.ai login in Firefox…");
+            export_firefox().or_else(|| {
+                eprintln!("none in Firefox; checking Chromium browsers (macOS may ask for keychain access — click Allow)…");
+                export_chromium(None)
+            })
+        }
     };
     let Some((cookies, source)) = found else {
         return Err(err(
@@ -395,12 +403,33 @@ pub fn auth_export(account: &str, browser: &str) -> io::Result<i32> {
         ));
     };
     save_cookies(account, &cookies, &source)?;
-    println!("check it: origz muse status --account {account}");
-    Ok(0)
+    // Verify immediately, like muse-cli's status check after export.
+    eprintln!("verifying login with the gateway…");
+    match Gateway::connect(account) {
+        Ok(mut gw) => {
+            let sessions = gw
+                .call_json("sessions.list", &json!({}), None, None)
+                .ok()
+                .and_then(|v| v["sessions"].as_array().map(|a| a.len()))
+                .unwrap_or(0);
+            println!(
+                "login OK — vm {} · {sessions} sessions. Run: origz",
+                gw.vm_id
+            );
+            Ok(0)
+        }
+        Err(e) => {
+            eprintln!(
+                "cookies saved, but gateway verification failed: {e}\n                 If you just logged in, wait a moment and run: origz muse status --account {account}"
+            );
+            Ok(1)
+        }
+    }
 }
 
 // ------------------------------------------------------------ HTTPS auth
 
+#[allow(deprecated)]
 fn install_crypto_provider() {
     // ring instead of aws-lc: cross-compiles to Darwin from Linux.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -409,7 +438,7 @@ fn install_crypto_provider() {
 fn agent() -> ureq::Agent {
     install_crypto_provider();
     ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
+        .timeout_global(Some(Duration::from_secs(10)))
         .http_status_as_error(false)
         .build()
         .into()
@@ -781,9 +810,9 @@ impl Gateway {
             )
         })?;
         if let tungstenite::stream::MaybeTlsStream::Rustls(stream) = ws.get_mut() {
-            let _ = stream.sock.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.sock.set_read_timeout(Some(Duration::from_secs(5)));
         } else if let tungstenite::stream::MaybeTlsStream::Plain(stream) = ws.get_mut() {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         }
         // Noise XX initiator, empty payloads.
         let params: snow::params::NoiseParams = "Noise_XX_25519_AESGCM_SHA256"
@@ -1320,7 +1349,25 @@ pub enum MuseCmd {
     },
 }
 
-pub fn run(_cfg: &Config, account: &str, cmd: MuseCmd) -> io::Result<i32> {
+pub fn run(cfg: &Config, account: &str, cmd: MuseCmd) -> io::Result<i32> {
+    if !cfg.accounts.contains_key(account) {
+        // One-command login: create the slot on first use.
+        let mut cfg = cfg.clone();
+        cfg.accounts.insert(
+            account.to_string(),
+            store::Account {
+                provider: "muse".into(),
+                runtime: "wrap".into(),
+                dir: None,
+                env: Default::default(),
+            },
+        );
+        if cfg.default.is_none() {
+            cfg.default = Some(account.to_string());
+        }
+        store::save(&cfg)?;
+        eprintln!("created account slot {account}");
+    }
     match cmd {
         MuseCmd::AuthExport { browser } => auth_export(account, &browser),
         MuseCmd::Send { text, thread, wait } => {

@@ -26,7 +26,9 @@ use ratatui::widgets::{
 use ratatui::{Frame, Terminal};
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Stdout};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
+use std::time::Instant;
 
 const BG: Color = Color::Rgb(13, 15, 23);
 const PANEL: Color = Color::Rgb(20, 23, 36);
@@ -94,6 +96,7 @@ enum Action {
     NewSideChat(String),
     FetchPanel(String, String),
     Copy(String),
+    Update,
 }
 
 #[derive(Default, Clone)]
@@ -129,6 +132,8 @@ struct App {
     active_thread: Option<String>,
     panel_title: String,
     panel_lines: Vec<String>,
+    busy: Option<(u64, String, Instant)>,
+    job_gen: u64,
 }
 
 impl App {
@@ -162,6 +167,8 @@ impl App {
             active_thread: None,
             panel_title: String::new(),
             panel_lines: Vec::new(),
+            busy: None,
+            job_gen: 0,
         };
         app.refresh_local();
         // The Muse session is the owner's current muse.ai account.
@@ -249,6 +256,47 @@ impl App {
             "tasks" => Action::FetchPanel(account.to_string(), "Tasks".into()),
             "mail" => Action::FetchPanel(account.to_string(), "Mail".into()),
             "files" => Action::FetchPanel(account.to_string(), "Files".into()),
+            "login" => Action::Login(account.to_string()),
+            "update" => Action::Update,
+            "doctor" => {
+                self.view = View::Doctor;
+                Action::None
+            }
+            cmd if cmd.starts_with("account ") => {
+                let name = cmd.trim_start_matches("account ").trim();
+                if let Some(i) = self.accounts.iter().position(|a| a == name) {
+                    self.selected = i;
+                    self.active_thread = None;
+                    self.status = format!("switched to {name}");
+                } else {
+                    self.status = format!("no account {name} — /add muse {name}");
+                }
+                Action::None
+            }
+            cmd if cmd.starts_with("add ") => {
+                let parts: Vec<&str> = cmd.split_whitespace().collect();
+                if parts.len() == 3 {
+                    let (provider, name) = (parts[1], parts[2]);
+                    self.cfg.accounts.insert(
+                        name.to_string(),
+                        store::Account {
+                            provider: provider.to_string(),
+                            runtime: "wrap".into(),
+                            dir: None,
+                            env: Default::default(),
+                        },
+                    );
+                    let _ = store::save(&self.cfg);
+                    self.refresh_local();
+                    if let Some(i) = self.accounts.iter().position(|a| a == name) {
+                        self.selected = i;
+                    }
+                    self.status = format!("added {name} ({provider}) · /login to sign in");
+                } else {
+                    self.status = "usage: /add <provider> <name>".into();
+                }
+                Action::None
+            }
             "status" => {
                 self.transcript.push((
                     "origz".into(),
@@ -263,7 +311,7 @@ impl App {
             other => {
                 self.transcript.push((
                     "origz".into(),
-                    format!("unknown /{other} — try /help /threads /new /main /feed /goals /tasks"),
+                    format!("unknown /{other} — try /help /login /add /account /update /threads /new /main"),
                 ));
                 Action::None
             }
@@ -316,6 +364,15 @@ impl App {
             if self.palette {
                 self.view = View::Accounts;
             }
+            return Action::None;
+        }
+        if self.busy.is_some()
+            && (code == KeyCode::Esc
+                || (mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c')))
+        {
+            self.job_gen += 1;
+            self.busy = None;
+            self.status = "cancelled (result will be ignored)".into();
             return Action::None;
         }
         if self.view == View::Chat && !self.filtering {
@@ -418,7 +475,8 @@ impl App {
                     self.filtering = false;
                     self.palette = false;
                     if let Some(a) = self.current().cloned() {
-                        return Action::Launch(a);
+                        self.view = View::Chat;
+                        self.status = format!("chat with {a} · L launch full CLI");
                     }
                 }
                 KeyCode::Backspace => {
@@ -437,7 +495,11 @@ impl App {
             return Action::None;
         }
         match code {
-            KeyCode::Char('q') | KeyCode::Esc => Action::Quit,
+            KeyCode::Char('q') => Action::Quit,
+            KeyCode::Esc => {
+                self.view = View::Chat;
+                Action::None
+            }
             KeyCode::Char('?') => {
                 self.help = true;
                 Action::None
@@ -491,15 +553,22 @@ impl App {
                 Some(a) => Action::Login(a),
                 None => Action::None,
             },
+            KeyCode::Char('L') => match self.current().cloned() {
+                Some(a) => Action::Launch(a),
+                None => Action::None,
+            },
             KeyCode::Enter => match self.view {
                 View::History => match self.history.get(self.hist_selected).cloned() {
                     Some(e) => Action::Resume(e),
                     None => Action::None,
                 },
-                _ => match self.current().cloned() {
-                    Some(a) => Action::Launch(a),
-                    None => Action::None,
-                },
+                _ => {
+                    if let Some(a) = self.current().cloned() {
+                        self.view = View::Chat;
+                        self.status = format!("chat with {a} · L launch full CLI");
+                    }
+                    Action::None
+                }
             },
             _ => Action::None,
         }
@@ -1191,10 +1260,99 @@ pub fn run(cfg: &Config) -> io::Result<i32> {
     result
 }
 
+enum JobResult {
+    Chat(String, Result<String, String>),
+    Threads(Result<Vec<(String, String, bool)>, String>),
+    OpenThread(Result<Vec<(String, String)>, String>),
+    NewSideChat(String, Result<String, String>),
+    Panel(String, Result<Vec<String>, String>),
+    Login(String, Result<String, String>),
+    Update(Result<String, String>),
+}
+
+fn spawn_job<F>(tx: &Sender<(u64, JobResult)>, job_id: u64, job: F)
+where
+    F: FnOnce() -> JobResult + Send + 'static,
+{
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+            .unwrap_or_else(|_| JobResult::Chat(String::new(), Err("worker panicked".into())));
+        let _ = tx.send((job_id, result));
+    });
+}
+
 fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::Result<i32> {
+    #[allow(clippy::type_complexity)]
+    let (tx, rx): (Sender<(u64, JobResult)>, Receiver<(u64, JobResult)>) = channel();
     loop {
+        // Drain worker results without blocking the UI.
+        while let Ok((job_id, result)) = rx.try_recv() {
+            if job_id != app.job_gen {
+                continue; // cancelled
+            }
+            app.busy = None;
+            match result {
+                JobResult::Chat(account, Ok(text)) => {
+                    app.transcript.push((account.clone(), text));
+                    app.status = format!("{account} selesai");
+                }
+                JobResult::Chat(account, Err(e)) => {
+                    app.transcript
+                        .push((account.clone(), format!("error: {e}")));
+                    app.status = format!("{account}: {e}");
+                }
+                JobResult::Threads(Ok(threads)) => {
+                    app.status = format!("{} side chats", threads.len());
+                    app.threads = threads;
+                }
+                JobResult::Threads(Err(e)) => app.status = format!("threads: {e}"),
+                JobResult::OpenThread(Ok(lines)) if !lines.is_empty() => {
+                    app.transcript = lines;
+                    app.status = "thread loaded".into();
+                }
+                JobResult::OpenThread(Ok(_)) => app.status = "empty thread".into(),
+                JobResult::OpenThread(Err(e)) => app.status = format!("history: {e}"),
+                JobResult::NewSideChat(account, Ok(sid)) => {
+                    app.active_thread = Some(sid);
+                    app.transcript = vec![(
+                        "origz".into(),
+                        "Side chat baru. Ketik prompt pertama.".into(),
+                    )];
+                    app.status = "new side chat".into();
+                    let _ = account;
+                }
+                JobResult::NewSideChat(_, Err(e)) => app.status = format!("new side chat: {e}"),
+                JobResult::Panel(kind, Ok(lines)) => {
+                    app.panel_title = kind;
+                    app.panel_lines = lines;
+                }
+                JobResult::Login(account, Ok(msg)) => {
+                    app.transcript.push(("origz".into(), msg));
+                    app.status = format!("login {account} OK");
+                    app.refresh_local();
+                }
+                JobResult::Login(account, Err(e)) => {
+                    app.transcript
+                        .push(("origz".into(), format!("login {account}: {e}")));
+                    app.status = format!("login {account}: {e}");
+                }
+                JobResult::Update(Ok(msg)) => {
+                    app.transcript.push(("origz".into(), msg));
+                    app.status = "updated — restart origz to use the new binary".into();
+                }
+                JobResult::Update(Err(e)) => app.status = format!("update: {e}"),
+                JobResult::Panel(kind, Err(e)) => {
+                    app.panel_title = kind;
+                    app.panel_lines = vec![format!("error: {e}")];
+                }
+            }
+        }
+        if let Some((_, label, since)) = &app.busy {
+            app.status = format!("◐ {label}… {}s · Esc cancel", since.elapsed().as_secs());
+        }
         terminal.draw(|f| draw(f, app))?;
-        if !event::poll(Duration::from_millis(250))? {
+        if !event::poll(Duration::from_millis(50))? {
             continue;
         }
         let action = match event::read()? {
@@ -1245,121 +1403,145 @@ fn event_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) 
                 };
             }
             Action::Login(name) => {
-                suspend(terminal)?;
-                let code = crate::login_account(&app.cfg, &name);
-                resume(terminal)?;
-                app.refresh();
-                app.status = match code {
-                    Ok(c) => format!("login {name} finished ({c})"),
-                    Err(e) => format!("login {name}: {e}"),
-                };
+                let is_muse = app
+                    .cfg
+                    .accounts
+                    .get(&name)
+                    .map(|a| a.provider == "muse")
+                    .unwrap_or(name.contains("muse"));
+                if is_muse {
+                    // In-app login: browser cookie export + gateway verify
+                    // on the worker; the TUI stays open and responsive.
+                    app.view = View::Chat;
+                    app.job_gen += 1;
+                    let job_id = app.job_gen;
+                    app.busy = Some((
+                        job_id,
+                        format!("login {name} (approve keychain if asked)"),
+                        Instant::now(),
+                    ));
+                    spawn_job(&tx, job_id, move || {
+                        let result = muse::auth_export(&name, "auto")
+                            .map(|_| format!("login {name} OK — chat ready"))
+                            .map_err(|e| e.to_string());
+                        JobResult::Login(name, result)
+                    });
+                } else {
+                    suspend(terminal)?;
+                    let code = crate::login_account(&app.cfg, &name);
+                    resume(terminal)?;
+                    app.refresh();
+                    app.status = match code {
+                        Ok(c) => format!("login {name} finished ({c})"),
+                        Err(e) => format!("login {name}: {e}"),
+                    };
+                }
+            }
+            Action::Update => {
+                app.job_gen += 1;
+                let job_id = app.job_gen;
+                app.busy = Some((job_id, "updating origz".into(), Instant::now()));
+                let cfg = app.cfg.clone();
+                spawn_job(&tx, job_id, move || {
+                    let result = run::update(&cfg, false)
+                        .map(|_| "origz updated to the latest release".to_string())
+                        .map_err(|e| e.to_string());
+                    JobResult::Update(result)
+                });
             }
             Action::Chat(account, prompt) => {
-                terminal.draw(|f| draw(f, app))?;
+                app.job_gen += 1;
+                let job_id = app.job_gen;
+                app.busy = Some((job_id, format!("{account} lagi mikir"), Instant::now()));
                 let is_muse = app
                     .cfg
                     .accounts
                     .get(&account)
                     .map(|a| a.provider == "muse")
                     .unwrap_or(false);
-                if is_muse {
-                    // Personal muse.ai agent session (this account), via gateway.
-                    match muse::send_wait(&account, &prompt, app.active_thread.as_deref(), 180) {
-                        Ok(result) => {
-                            let text = result["reply"]["text"]
-                                .as_str()
-                                .map(str::to_string)
-                                .unwrap_or_else(|| {
-                                    result["note"].as_str().unwrap_or("(no reply)").to_string()
-                                });
-                            app.transcript.push((account.clone(), text));
-                            app.status = format!("{account} selesai");
+                let cfg = app.cfg.clone();
+                let thread = app.active_thread.clone();
+                spawn_job(&tx, job_id, move || {
+                    if is_muse {
+                        match muse::send_wait(&account, &prompt, thread.as_deref(), 180) {
+                            Ok(result) => JobResult::Chat(
+                                account,
+                                Ok(result["reply"]["text"]
+                                    .as_str()
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| {
+                                        result["note"].as_str().unwrap_or("(no reply)").to_string()
+                                    })),
+                            ),
+                            Err(e) => JobResult::Chat(account, Err(e.to_string())),
                         }
-                        Err(e) => {
-                            app.transcript
-                                .push((account.clone(), format!("error: {e}")));
-                            app.status = format!("{account}: {e}");
+                    } else {
+                        match run::exec_capture(&cfg, &account, &prompt, false) {
+                            Ok(out) => {
+                                let mut text =
+                                    String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                if text.is_empty() {
+                                    text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                                }
+                                if text.is_empty() {
+                                    text = format!("(exit {})", out.status.code().unwrap_or(1));
+                                }
+                                JobResult::Chat(account, Ok(text))
+                            }
+                            Err(e) => JobResult::Chat(account, Err(e.to_string())),
                         }
                     }
-                    app.refresh();
-                    continue;
-                }
-                match run::exec_capture(&app.cfg, &account, &prompt, false) {
-                    Ok(out) => {
-                        let mut text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                        if text.is_empty() {
-                            text = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                        }
-                        if text.is_empty() {
-                            text = format!("(exit {})", out.status.code().unwrap_or(1));
-                        }
-                        app.transcript.push((account.clone(), text));
-                        app.status = format!("{account} selesai");
-                    }
-                    Err(e) => {
-                        app.transcript
-                            .push((account.clone(), format!("error: {e}")));
-                        app.status = format!("{account}: {e}");
-                    }
-                }
-                app.refresh();
+                });
             }
             Action::LoadThreads(account) => {
-                terminal.draw(|f| draw(f, app))?;
-                match muse::threads(&account) {
-                    Ok(threads) => {
-                        app.status = format!("{} side chats", threads.len());
-                        app.threads = threads;
-                    }
-                    Err(e) => app.status = format!("threads: {e}"),
-                }
+                app.job_gen += 1;
+                let job_id = app.job_gen;
+                app.busy = Some((job_id, "loading chats".into(), Instant::now()));
+                spawn_job(&tx, job_id, move || {
+                    JobResult::Threads(muse::threads(&account).map_err(|e| e.to_string()))
+                });
             }
             Action::OpenThread(account, thread) => {
-                terminal.draw(|f| draw(f, app))?;
                 app.active_thread = thread.clone();
-                match muse::history_lines(&account, thread.as_deref(), 30) {
-                    Ok(lines) if !lines.is_empty() => {
-                        app.transcript = lines;
-                        app.status = "thread loaded".into();
-                    }
-                    Ok(_) => app.status = "empty thread".into(),
-                    Err(e) => app.status = format!("history: {e}"),
-                }
                 app.view = View::Chat;
+                app.job_gen += 1;
+                let job_id = app.job_gen;
+                app.busy = Some((job_id, "loading thread".into(), Instant::now()));
+                spawn_job(&tx, job_id, move || {
+                    JobResult::OpenThread(
+                        muse::history_lines(&account, thread.as_deref(), 30)
+                            .map_err(|e| e.to_string()),
+                    )
+                });
             }
             Action::NewSideChat(account) => {
-                terminal.draw(|f| draw(f, app))?;
+                app.view = View::Chat;
                 let title = if app.chat_input.trim().is_empty() {
                     None
                 } else {
                     Some(app.chat_input.trim().to_string())
                 };
-                match muse::start_session(&account, title.as_deref()) {
-                    Ok(sid) => {
-                        app.chat_input.clear();
-                        app.active_thread = Some(sid);
-                        app.transcript = vec![(
-                            "origz".into(),
-                            "Side chat baru. Ketik prompt pertama.".into(),
-                        )];
-                        app.status = "new side chat".into();
-                        if let Ok(threads) = muse::threads(&account) {
-                            app.threads = threads;
-                        }
-                    }
-                    Err(e) => app.status = format!("new side chat: {e}"),
-                }
-                app.view = View::Chat;
+                app.chat_input.clear();
+                app.job_gen += 1;
+                let job_id = app.job_gen;
+                app.busy = Some((job_id, "new side chat".into(), Instant::now()));
+                spawn_job(&tx, job_id, move || {
+                    let result =
+                        muse::start_session(&account, title.as_deref()).map_err(|e| e.to_string());
+                    JobResult::NewSideChat(account, result)
+                });
             }
             Action::FetchPanel(account, kind) => {
                 app.panel_title = kind.clone();
                 app.panel_lines = vec!["loading…".into()];
                 app.view = View::Panel;
-                terminal.draw(|f| draw(f, app))?;
-                match muse::panel_lines(&account, &kind) {
-                    Ok(lines) => app.panel_lines = lines,
-                    Err(e) => app.panel_lines = vec![format!("error: {e}")],
-                }
+                app.job_gen += 1;
+                let job_id = app.job_gen;
+                app.busy = Some((job_id, format!("loading {kind}"), Instant::now()));
+                spawn_job(&tx, job_id, move || {
+                    let result = muse::panel_lines(&account, &kind).map_err(|e| e.to_string());
+                    JobResult::Panel(kind, result)
+                });
             }
             Action::Copy(text) => {
                 app.status = copy_osc52(&text);

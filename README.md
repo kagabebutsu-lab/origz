@@ -81,7 +81,13 @@ layer the vendor TUIs (OpenCode, Claude Code, Copilot) don't have:
   composer (quits when empty), `Ctrl+R` quotes the last reply, `Ctrl+Y`
   copies it via OSC 52, slash commands in chat: `/help /threads /new
   /main /feed /goals /ideas /tasks /mail /files /status`.
-- Keys: `1`-`6` views, `j`/`k` move, `q` quit.
+- Everything interactive, no closing the app: login (`l` or `/login`),
+  add/switch accounts (`/add muse muse-private`, `/account <name>`),
+  panels, threads and self-update (`/update`) all run inside the TUI on a
+  worker thread with a spinner and `Esc` cancel — the UI never freezes on
+  network calls. `Enter` opens chat with the selected account; `L`
+  launches the full vendor CLI.
+- Keys: `1`-`6` views, `j`/`k` move, `Esc` back to Chat, `q` quit.
   Non-terminal output falls back to the plain picker.
 
 ## Muse module (personal muse.ai agent)
