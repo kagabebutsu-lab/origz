@@ -1,0 +1,28 @@
+*origz.txt*  One CLI for all AI agent accounts
+
+INTRODUCTION                                    *origz*
+
+origz manages multiple Claude, Copilot, Muse, Codex, and pi accounts
+from one CLI and from Vim. An account is one isolated directory.
+
+COMMANDS                                        *origz-commands*
+
+:Origz [account]        Open the account picker, or one account, in a
+                        terminal split.
+:OrigzAccounts          Choose an account from a list.
+:'<,'>OrigzExec [account] [prompt]
+                        Send the selection plus prompt to `origz exec`
+                        and show the result in a scratch buffer.
+:OrigzUsage             Show `origz usage` in a scratch buffer.
+:OrigzHistory           Show `origz history` in a scratch buffer.
+
+CONFIGURATION                                   *origz-config*
+
+g:origz_bin             Path to the origz binary (default: "origz").
+
+Install with any plugin manager, fzf-style:
+  Plug 'USER/origz'
+  " lazy.nvim: { 'USER/origz', cmd = { 'Origz', 'OrigzExec' } }
+  " native: git clone ... ~/.vim/pack/origz/start/origz
+
+Requires Vim >= 8.2 or Neovim >= 0.9.

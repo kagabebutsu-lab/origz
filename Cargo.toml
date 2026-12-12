@@ -1,0 +1,20 @@
+[package]
+name = "origz"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "One CLI for all AI agent accounts: Claude, Copilot, Muse, Codex, and pi providers"
+repository = "https://github.com/USER/origz"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+
+[package.metadata.dist]
+dist = true

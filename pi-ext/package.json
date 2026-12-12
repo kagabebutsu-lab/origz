@@ -1,0 +1,1 @@
+{"description":"origz extensions for pi: account switching, guard, notify, usage","license":"MIT","name":"origz-pi-ext","pi":{"extensions":["./account.ts","./guard.ts","./notify.ts","./usage.ts"]},"version":"0.1.0"}
