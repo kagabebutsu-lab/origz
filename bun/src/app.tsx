@@ -68,11 +68,12 @@ export function App() {
   const [accountSel, setAccountSel] = useState(0);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
+  const [adding, setAdding] = useState<string | null>(null);
   const [msgs, setMsgs] = useState<Msg[]>([{
     role: "origz",
     text: hasLogin(cfg.default)
-      ? "Siap. Ketik prompt, Enter kirim. Tab: daftar chat · Ctrl+L: login/ganti profil · Alt+1..7: panel · F1: bantuan"
-      : "Belum login. Tekan Ctrl+L, pilih profil browser yang sudah login muse.ai.",
+      ? "Ready. Type a prompt, Enter to send. Tab: chats · Ctrl+A: accounts · Ctrl+L: login · Alt+1..7: panels · F1: help"
+      : "Not logged in. Press Ctrl+L and pick a browser profile signed in to muse.ai.",
   }]);
   const [input, setInput] = useState("");
   const [status, setStatus] = useState("starting…");
@@ -138,37 +139,75 @@ export function App() {
     });
   }, [account, run]);
 
-  const login = useCallback(() => run("scanning browser profiles", async b => {
+  const vendorLogin = useCallback(async (provider: string) => {
+    const { join } = await import("node:path");
+    const { ORIGZ_HOME } = await import("./bridge");
+    const dir = join(ORIGZ_HOME, "accounts", account);
+    const env = { ...process.env };
+    let cmd: string[];
+    if (provider === "claude") { env.CLAUDE_CONFIG_DIR = dir; cmd = ["claude", "auth", "login"]; }
+    else if (provider === "gemini") { env.GEMINI_HOME = dir; env.HOME = dir; cmd = ["gemini"]; }
+    else { env.COPILOT_HOME = dir; delete env.GH_TOKEN; delete env.GITHUB_TOKEN; cmd = ["copilot", "login"]; }
+    setStatus(`running ${cmd.join(" ")} — complete login, then exit that CLI`);
+    await renderer.suspend();
+    try {
+      const proc = Bun.spawn(cmd, { env, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+      await proc.exited;
+    } catch (e: any) {
+      console.error(`${provider} CLI not found? Install it first. ${e.message}`);
+    }
+    await renderer.resume();
+    setStatus(`${provider} login finished for ${account} — send a chat to verify`);
+  }, [account, renderer]);
+
+  const login = useCallback(() => {
+    const provider = cfg.accounts.find(a => a.name === account)?.provider ?? "muse";
+    if (["claude", "gemini", "copilot"].includes(provider)) {
+      void vendorLogin(provider);
+      return;
+    }
+    return run("scanning browser profiles", async b => {
     const isGemini = cfg.accounts.find(a => a.name === account)?.provider === "gemini-browser";
     const candidates: Candidate[] = await b.call(
       { cmd: isGemini ? "gemini_candidates" : "candidates", account });
     if (!candidates.length) {
-      setMsgs(m => [...m, { role: "origz", text: "Nggak ada login muse.ai di profil browser mana pun. Login dulu di muse.ai (Firefox/Chrome/Brave/Arc/Edge), lalu Ctrl+L lagi." }]);
+      setMsgs(m => [...m, { role: "origz", text: "No muse.ai login in any browser profile. Sign in at muse.ai first (Firefox/Chrome/Brave/Arc/Edge), then Ctrl+L again." }]);
       setStatus("no browser login found");
       return;
     }
     setPicker(candidates); setPickerSel(0);
-    setStatus(`${candidates.length} profil ditemukan — pilih satu`);
-  }), [account, run]);
+    setStatus(`${candidates.length} profiles found — pick one`);
+  });
+  }, [account, cfg, run, vendorLogin]);
 
   const useCandidate = useCallback((c: Candidate) => {
     setPicker(null);
-    run(`login dari ${c.browser} · ${c.profile}`, async b => {
+    run(`login from ${c.browser} · ${c.profile}`, async b => {
       const isGemini = cfg.accounts.find(a => a.name === account)?.provider === "gemini-browser";
       const res = await b.call(
         { cmd: isGemini ? "gemini_use_candidate" : "use_candidate", account, index: c.index });
       if (isGemini) {
-        setMsgs(m => [...m, { role: "origz", text: `Gemini login OK dari ${res.source}. Chat siap.` }]);
+        setMsgs(m => [...m, { role: "origz", text: `Gemini login OK from ${res.source}. Chat ready.` }]);
         setStatus("login OK");
         return;
       }
-      setMsgs(m => [...m, { role: "origz", text: `Login OK dari ${res.source} — vm ${res.vm_id}, ${res.sessions} sessions. Chat siap.` }]);
+      setMsgs(m => [...m, { role: "origz", text: `Login OK from ${res.source} — vm ${res.vm_id}, ${res.sessions} sessions. Chat ready.` }]);
       setStatus("login OK");
       setThreads(await b.call({ cmd: "threads", account }));
     });
   }, [account, run]);
 
   const send = useCallback((text: string) => {
+    if (adding) {
+      const name = text.trim().split(/\s+/)[0];
+      if (name) {
+        const next = { ...cfg, accounts: [...cfg.accounts.filter(a => a.name !== name), { name, provider: adding }] };
+        setCfg(next); saveConfig(next); setAccount(name);
+        setStatus(`added ${name} (${adding}) — Ctrl+L to log in`);
+      }
+      setAdding(null);
+      return;
+    }
     if (editing) {
       const newName = text.trim().split(/\s+/)[0];
       if (newName && newName !== editing) {
@@ -193,13 +232,13 @@ export function App() {
       if (name === "new") return run("new side chat", async b => {
         const res = await b.call({ cmd: "new_session", account, title: rest.join(" ") || undefined });
         setActiveThread(res.session_id);
-        setMsgs([{ role: "origz", text: "Side chat baru. Ketik prompt pertama." }]);
+        setMsgs([{ role: "origz", text: "New side chat. Type your first prompt." }]);
         setThreads(await b.call({ cmd: "threads", account }));
       });
       if (name === "add" && rest.length === 2) {
         const next = { ...cfg, accounts: [...cfg.accounts.filter(a => a.name !== rest[1]), { name: rest[1], provider: rest[0] }] };
         setCfg(next); saveConfig(next); setAccount(rest[1]);
-        setStatus(`added ${rest[1]} — Ctrl+L buat login`);
+        setStatus(`added ${rest[1]} — Ctrl+L to log in`);
         return;
       }
       if (name === "account" && rest[0]) {
@@ -242,15 +281,15 @@ export function App() {
     setMsgs(m => [...m, { role: "you", text }]);
     const provider = cfg.accounts.find(a => a.name === account)?.provider ?? "muse";
     if (provider === "gemini-browser") {
-      run(`${account} (Gemini) lagi mikir`, async b => {
+      run(`${account} (Gemini) is thinking`, async b => {
         const res = await b.call({ cmd: "gemini_send", account, text }, 150_000);
         setMsgs(m => [...m, { role: account, text: res.reply }]);
-        setStatus("selesai");
+        setStatus("done");
       });
       return;
     }
     if ((POOL_PROVIDERS as readonly string[]).includes(provider)) {
-      setBusy(`${provider} pool lagi mikir`); busySince.current = Date.now();
+      setBusy(`${provider} pool is thinking`); busySince.current = Date.now();
       poolSend(provider, text)
         .then(res => {
           setMsgs(m => [...m, { role: res.account, text: res.text }]);
@@ -265,17 +304,17 @@ export function App() {
         .finally(() => setBusy(null));
       return;
     }
-    run(`${account} lagi mikir`, async b => {
+    run(`${account} is thinking`, async b => {
       const res = await b.call({ cmd: "send", account, text, thread: activeThread, wait: 300 }, 330_000);
       setMsgs(m => [...m, { role: account, text: res.reply ?? res.note ?? "(no reply)" }]);
-      setStatus("selesai");
+      setStatus("done");
     });
-  }, [account, activeThread, cfg, editing, loadThreads, login, openPanel, run]);
+  }, [account, activeThread, adding, cfg, editing, loadThreads, login, openPanel, run]);
 
   useEffect(() => {
     const t = setInterval(() => setTick(x => x + 1), 500);
     // Never block boot on the network: UI is usable immediately.
-    setStatus(hasLogin(account) ? "ready — Tab load chats · Ctrl+L ganti profil" : "Ctrl+L buat login");
+    setStatus(hasLogin(account) ? "ready — Tab loads chats · Ctrl+L switches profile" : "Ctrl+L to log in");
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -297,6 +336,12 @@ export function App() {
       if (key.name === "escape" || key.name === "q") setAccountPicker(false);
       else if (key.name === "down" || key.name === "j") setAccountSel(s => Math.min(s + 1, cfg.accounts.length - 1));
       else if (key.name === "up" || key.name === "k") setAccountSel(s => Math.max(s - 1, 0));
+      else if (key.name === "a") {
+        const providers = ["muse", "claude", "gemini", "copilot", "gemini-browser"];
+        setAdding(providers[0]);
+        setAccountPicker(false);
+        setStatus("add account: Tab cycles provider, type name, Enter saves");
+      }
       else if (key.name === "d" && cfg.accounts[accountSel]) {
         const target = cfg.accounts[accountSel];
         if (confirmRemove === target.name) {
@@ -349,6 +394,11 @@ export function App() {
       return;
     }
     if (key.ctrl && key.name === "b") { setSidebarFocus(f => !f); return; }
+    if (key.name === "tab" && adding) {
+      const providers = ["muse", "claude", "gemini", "copilot", "gemini-browser"];
+      setAdding(providers[(providers.indexOf(adding) + 1) % providers.length]);
+      return;
+    }
     if (key.name === "tab") {
       setView("Chat");
       setSidebarFocus(f => !f);
@@ -420,10 +470,12 @@ export function App() {
                 ))}
                 {busy && <text fg={T.yellow}>◐ {busy}… {elapsed}s</text>}
               </scrollbox>
+              {adding && <text fg={T.yellow}>Add account · provider: {adding} (Tab to change) · type a name, Enter saves</text>}
+              {editing && <text fg={T.yellow}>Rename {editing}: type the new name, Enter saves</text>}
               <box height={Math.min(8, 2 + input.split("\n").length)} border borderColor={sidebarFocus ? T.border : T.accent} backgroundColor={T.panel} paddingX={1}>
                 <textarea ref={taRef} onContentChange={() => setInput(taRef.current?.plainText ?? "")}
                        focused={!sidebarFocus && !picker && !help && !accountPicker}
-                       placeholder="Ketik prompt… Enter kirim · Shift+Enter baris baru · /help · Ctrl+L login · Ctrl+A akun"
+                       placeholder="Type a prompt… Enter send · Shift+Enter newline · /help · Ctrl+L login · Ctrl+A accounts"
                        keyBindings={[
                          { name: "return", action: "submit" },
                          { name: "return", shift: true, action: "newline" },
@@ -460,7 +512,7 @@ export function App() {
       {picker && (
         <box position="absolute" left={Math.max(2, Math.floor(width / 2) - 40)} top={4} width={80}
              border borderColor={T.accent} backgroundColor={T.panel} flexDirection="column" paddingX={2} paddingY={1}
-             title={`Login ${account} — pilih profil browser`}>
+             title={`Login ${account} — pick a browser profile`}>
           {picker.map((c, i) => (
             <box key={c.index} onMouseDown={() => useCandidate(c)}
                  backgroundColor={i === pickerSel ? T.accent : undefined} paddingX={1}>
@@ -470,14 +522,14 @@ export function App() {
               </text>
             </box>
           ))}
-          <text fg={T.muted}>↑↓/angka/klik pilih · Enter impor · Esc batal. Profil = akun muse.ai yang login di situ.</text>
+          <text fg={T.muted}>↑↓/number/click to pick · Enter imports · Esc cancels. A profile is the account signed in there.</text>
         </box>
       )}
 
       {accountPicker && (
         <box position="absolute" left={Math.max(2, Math.floor(width / 2) - 40)} top={4} width={80}
              border borderColor={T.accent} backgroundColor={T.panel} flexDirection="column" paddingX={2} paddingY={1}
-             title="Accounts — Ctrl+A · ↑↓ Enter pindah · Esc tutup">
+             title="Accounts — ↑↓ move · Enter switch · a add · e edit · d remove · Esc close">
           {cfg.accounts.map((a, i) => {
             const pct = usagePercent(a.provider, a.name);
             return (
@@ -495,14 +547,38 @@ export function App() {
               </box>
             );
           })}
-          <text fg={T.muted}>/add &lt;provider&gt; &lt;nama&gt; buat akun baru · provider: muse claude gemini copilot gemini-browser</text>
+          <text fg={T.muted}>a add · e edit · d remove (twice) · providers: muse claude gemini copilot gemini-browser</text>
         </box>
       )}
 
       {help && (
         <box position="absolute" left={Math.max(2, Math.floor(width / 2) - 40)} top={3} width={80}
              border borderColor={T.accent} backgroundColor={T.panel} flexDirection="column" paddingX={2} paddingY={1} title="Help">
-          <text fg={T.text}>{"Ctrl+L login (picker profil browser)\nTab sidebar chats · j/k Enter buka · klik juga bisa\nCtrl+N side chat baru · Alt+1..7 Chat/Feed/Goals/Ideas/Tasks/Mail/Files\nKlik tab header buat pindah section\n/login /add muse <nama> /account <nama> /new /main /threads /feed…\nCtrl+C kosongkan input / quit · F1 help ini"}</text>
+          {[
+            "KEYS",
+            "Ctrl+A accounts (a add, e edit, d remove, Enter switch)",
+            "Ctrl+L login (browser profile picker, or vendor login for pool providers)",
+            "Ctrl+N new side chat, Ctrl+B sidebar, Ctrl+Y copy last reply",
+            "Tab chats sidebar, j/k move, Enter open, Esc back/cancel",
+            "Alt+1..7 sections (provider-aware tabs), click tabs and chats",
+            "Enter send, Shift+Enter / Alt+Enter / Ctrl+J newline",
+            "Ctrl+C clear input, again to quit, F1 this help",
+            "",
+            "COMMANDS",
+            "/login, /add <provider> <name>, /account <name>, /remove <name>",
+            "/rename <old> <new>, /new [title], /main, /threads, /clear",
+            "/pool, /pool strategy round-robin|least-used|failover",
+            "/feed /goals /ideas /tasks /mail /files (muse), /help",
+            "",
+            "PROVIDERS",
+            "muse: personal muse.ai agent, login from browser profile",
+            "gemini-browser: Gemini web, Google session from Brave/Chrome profile",
+            "claude / gemini / copilot: vendor CLI pool, rotation + failover",
+            "",
+            "CLI",
+            "origz auth list|export [--profile x], status, threads, history",
+            "origz send <text>, pool status|strategy|send, add, ls, --account <name>",
+          ].map((line, i) => <text key={i} fg={T.text}>{line || " "}</text>)}
         </box>
       )}
     </box>
