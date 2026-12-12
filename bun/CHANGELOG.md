@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.1.5 — 2026-12-13
+
+- Gemini StreamGenerate now sends the `Authorization: SAPISIDHASH`
+  header derived from the SAPISID cookie. Complete cookies and tokens
+  without it still got an empty 400.
+
 ## v2.1.4 — 2026-12-13
 
 - Gemini cookie set completed: `__Secure-1PAPISID`,

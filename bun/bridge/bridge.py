@@ -676,6 +676,26 @@ def _log_gemini_error(account, status, body, diagnostics=""):
         return None
 
 
+def sapisidhash(cookies, origin="https://gemini.google.com"):
+    """Authorization header Google requires on StreamGenerate.
+
+    SAPISIDHASH <ts>_<sha1("<ts> <SAPISID> <origin>")>. Without it the
+    endpoint answers an empty 400 even with complete cookies/tokens.
+    """
+    import hashlib
+    jar = {}
+    for part in cookies.split(";"):
+        if "=" in part:
+            k, v = part.strip().split("=", 1)
+            jar[k] = v
+    sapisid = jar.get("SAPISID") or jar.get("__Secure-3PAPISID")
+    if not sapisid:
+        return None
+    ts = int(time.time())
+    digest = hashlib.sha1(f"{ts} {sapisid} {origin}".encode()).hexdigest()
+    return f"SAPISIDHASH {ts}_{digest}"
+
+
 def build_gemini_payload(text, request_uuid, language="en"):
     """Modern StreamGenerate inner request (81-slot JSPB array).
 
@@ -834,6 +854,9 @@ def gemini_send(account, text):
         "Origin": "https://gemini.google.com",
         "Referer": "https://gemini.google.com/",
     }
+    auth = sapisidhash(cookies)
+    if auth:
+        gemini_headers["Authorization"] = auth
     r = session.get("https://gemini.google.com/app", headers=gemini_headers, timeout=20)
     if r.status_code != 200:
         log = _log_gemini_error(account, r.status_code, r.text,
@@ -851,6 +874,9 @@ def gemini_send(account, text):
         params["bl"] = tokens["bl"]
     if tokens["f_sid"]:
         params["f.sid"] = tokens["f_sid"]
+    auth = sapisidhash(cookies)
+    if auth:
+        gemini_headers["Authorization"] = auth
     request_uuid = str(_uuid.uuid4()).upper()
     payload = build_gemini_payload(text, request_uuid, language)
     url = ("https://gemini.google.com/_/BardChatUi/data/"
@@ -863,7 +889,8 @@ def gemini_send(account, text):
     if r.status_code != 200:
         body = r.text
         diagnostics = (
-            f"impersonate: {impersonate} language: {language}\n"
+            f"impersonate: {impersonate} language: {language} "
+            f"sapisidhash: {'yes' if gemini_headers.get('Authorization') else 'no'}\n"
             f"params: {sorted(params)}\n"
             f"tokens: at={'yes' if tokens['at'] else 'no'} "
             f"bl={'yes' if tokens['bl'] else 'no'} "

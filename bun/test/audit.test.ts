@@ -180,7 +180,7 @@ esac
     const { origzHome } = sandbox();
     const version = run(origzHome, ["--version"]);
     expect(version.exitCode).toBe(0);
-    expect(version.stdout.toString()).toContain("2.1.4");
+    expect(version.stdout.toString()).toContain("2.1.5");
     expect(run(origzHome, ["--help"]).exitCode).toBe(0);
   });
 });
@@ -220,6 +220,9 @@ inner = json.loads(payload[1])
 assert len(inner) == 81 and inner[0][0] == "halo"
 assert inner[59] == "UUID-1" and inner[7] == 1 and inner[17] == [[0]]
 assert inner[2] == ["", "", "", None, None, None, None, None, None, ""]
+auth = m.sapisidhash("SAPISID=abc123; SID=x")
+assert auth.startswith("SAPISIDHASH ") and "_" in auth
+assert m.sapisidhash("SID=x") is None
 print("ok")`], { cwd: join(import.meta.dir, "..") });
     expect(proc.stdout.toString()).toContain("ok");
   });
