@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.1.1 — 2026-12-13
+
+- Gemini web 400 with empty body: the old Bard `[[text], None, None]`
+  f.req format is rejected by the current endpoint. Requests now use
+  the modern 81-slot inner array (message, language, metadata,
+  streaming flag, turn index, request UUID at index 59) with the
+  matching `x-goog-ext-525005358-jspb` header, rotate
+  `__Secure-1PSIDTS` via RotateCookies (throttled), and log request
+  diagnostics (param/token presence, cookie names, sizes, response
+  headers) so an empty-body error is still debuggable.
+
 ## v2.1.0 — 2026-12-13
 
 - Ctrl+A add/rename is now a form inside the account popup: works from

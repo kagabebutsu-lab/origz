@@ -656,18 +656,68 @@ def _sanitize(text):
     return text
 
 
-def _log_gemini_error(account, status, body):
+def _log_gemini_error(account, status, body, diagnostics=""):
     try:
         import datetime
         log_dir = ORIGZ_HOME / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         path = log_dir / f"gemini-{account}-{stamp}.log"
-        path.write_text(f"status: {status}\n\n{_sanitize(body)}\n")
+        path.write_text(
+            f"status: {status}\n{diagnostics}\n"
+            f"body_bytes: {len(body.encode(errors='replace'))}\n\n"
+            f"{_sanitize(body) if body.strip() else '(empty body)'}\n")
         os.chmod(path, 0o600)
         return str(path)
     except Exception:
         return None
+
+
+def build_gemini_payload(text, request_uuid, language="en"):
+    """Modern StreamGenerate inner request (81-slot JSPB array).
+
+    Shape mirrors the current Gemini web client / gemini_webapi: the
+    old [[text], None, None] Bard format is rejected with an empty 400.
+    """
+    inner = [None] * 81
+    inner[0] = [text, 0, None, None, None, None, 0]
+    inner[1] = [language]
+    inner[2] = ["", "", "", None, None, None, None, None, None, ""]
+    inner[6] = [1]
+    inner[7] = 1            # streaming flag
+    inner[10] = 1
+    inner[11] = 0
+    inner[17] = [[0]]       # turn index
+    inner[18] = 0
+    inner[27] = 1
+    inner[30] = [4]
+    inner[41] = [1]
+    inner[53] = 0
+    inner[59] = request_uuid
+    inner[61] = []
+    inner[68] = 1
+    inner[79] = 1
+    inner[80] = 1
+    return json.dumps([None, json.dumps(inner)])
+
+
+def _rotate_gemini_cookies(rq, cookie_file, cookies):
+    """Refresh __Secure-1PSIDTS via RotateCookies, throttled to 60s."""
+    try:
+        if time.time() - cookie_file.stat().st_mtime <= 60:
+            return cookies
+        r = rq.post("https://accounts.google.com/RotateCookies",
+                    headers={"Content-Type": "application/json",
+                             "Origin": "https://accounts.google.com",
+                             "Cookie": cookies},
+                    data='[000,"-0000000000000000000"]',
+                    impersonate="chrome", timeout=20)
+        if r.status_code == 200:
+            _refresh_gemini_cookies(cookie_file, cookies, r)
+            return cookie_file.read_text().strip()
+    except Exception:
+        pass
+    return cookies
 
 
 def parse_gemini_reply(text):
@@ -721,7 +771,7 @@ def gemini_send(account, text):
     cookie_file = account_dir(account) / "gemini-cookies.txt"
     if not cookie_file.exists():
         raise RuntimeError(f"no Gemini login for {account} — Ctrl+L and pick a browser profile signed in to Google")
-    cookies = cookie_file.read_text().strip()
+    cookies = _rotate_gemini_cookies(rq, cookie_file, cookie_file.read_text().strip())
     h = {"Cookie": cookies, "Referer": "https://gemini.google.com/app",
          "Origin": "https://gemini.google.com"}
     r = rq.get("https://gemini.google.com/app", headers=h, impersonate="chrome", timeout=20)
@@ -741,17 +791,28 @@ def gemini_send(account, text):
         params["bl"] = tokens["bl"]
     if tokens["f_sid"]:
         params["f.sid"] = tokens["f_sid"]
-    payload = json.dumps([None, json.dumps([[text], None, None])])
+    import uuid as _uuid
+    request_uuid = str(_uuid.uuid4()).upper()
+    payload = build_gemini_payload(text, request_uuid)
     url = ("https://gemini.google.com/_/BardChatUi/data/"
            "assistant.lamda.BardFrontendService/StreamGenerate")
     r = rq.post(url, params=params,
                 headers={**h, "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-                         "X-Same-Domain": "1"},
+                         "X-Same-Domain": "1",
+                         "x-goog-ext-525005358-jspb": f'["{request_uuid}",1]'},
                 data={"at": tokens["at"], "f.req": payload},
                 impersonate="chrome", timeout=120, stream=True)
     if r.status_code != 200:
         body = r.text
-        log = _log_gemini_error(account, r.status_code, body)
+        diagnostics = (
+            f"params: {sorted(params)}\n"
+            f"tokens: at={'yes' if tokens['at'] else 'no'} "
+            f"bl={'yes' if tokens['bl'] else 'no'} "
+            f"f.sid={'yes' if tokens['f_sid'] else 'no'}\n"
+            f"cookie_names: {sorted({c.split('=', 1)[0].strip() for c in cookies.split(';') if '=' in c})}\n"
+            f"prompt_chars: {len(text)} payload_chars: {len(payload)}\n"
+            f"response_headers: {_sanitize(str(dict(r.headers)))[:500]}")
+        log = _log_gemini_error(account, r.status_code, body, diagnostics)
         raise RuntimeError(
             f"Gemini StreamGenerate -> {r.status_code}: {_sanitize(body)[:300]}"
             + (f" (log: {log})" if log else ""))

@@ -180,7 +180,7 @@ esac
     const { origzHome } = sandbox();
     const version = run(origzHome, ["--version"]);
     expect(version.exitCode).toBe(0);
-    expect(version.stdout.toString()).toContain("2.1.0");
+    expect(version.stdout.toString()).toContain("2.1.1");
     expect(run(origzHome, ["--help"]).exitCode).toBe(0);
   });
 });
@@ -215,6 +215,11 @@ for partial in ["Hel", "Hello ]] world"]:
     frame = json.dumps([["wrb.fr",None,inner]])
     assert m.parse_gemini_frame(frame) == partial
 assert "hunter2" not in m._sanitize("SID=hunter2; x=1")
+payload = json.loads(m.build_gemini_payload("halo", "UUID-1"))
+inner = json.loads(payload[1])
+assert len(inner) == 81 and inner[0][0] == "halo"
+assert inner[59] == "UUID-1" and inner[7] == 1 and inner[17] == [[0]]
+assert inner[2] == ["", "", "", None, None, None, None, None, None, ""]
 print("ok")`], { cwd: join(import.meta.dir, "..") });
     expect(proc.stdout.toString()).toContain("ok");
   });
