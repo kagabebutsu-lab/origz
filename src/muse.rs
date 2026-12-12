@@ -401,7 +401,13 @@ pub fn auth_export(account: &str, browser: &str) -> io::Result<i32> {
 
 // ------------------------------------------------------------ HTTPS auth
 
+fn install_crypto_provider() {
+    // ring instead of aws-lc: cross-compiles to Darwin from Linux.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 fn agent() -> ureq::Agent {
+    install_crypto_provider();
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .http_status_as_error(false)
@@ -735,6 +741,7 @@ struct Frame {
 
 impl Gateway {
     pub fn connect(account: &str) -> io::Result<Gateway> {
+        install_crypto_provider();
         let cookies = load_cookies(account)?;
         let session = fetch_session_info(&cookies)?;
         let vm_id = std::env::var("ORIGZ_MUSE_VM_ID")
