@@ -109,6 +109,13 @@ async function cli(): Promise<number> {
     console.log(`default account: ${tail[0]}`);
     return 0;
   }
+  if (cmd === "workspace") {
+    if (!tail.length) { console.log(cfg.workspace ?? "(no workspace set)"); return 0; }
+    const next = { ...cfg, workspace: tail[0] === "off" ? undefined : tail.join(" ") };
+    saveConfig(next);
+    console.log(next.workspace ? `workspace: ${next.workspace}` : "workspace cleared");
+    return 0;
+  }
   if (cmd === "add") {
     const [provider, name] = tail;
     if (!provider || !name) { console.error("usage: origz add <provider> <name>"); return 2; }
