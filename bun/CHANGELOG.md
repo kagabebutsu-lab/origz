@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.2.0 — 2026-12-13
+
+- Gemini web now sends through the real browser profile via CDP
+  (headless Brave/Chrome/Arc/Edge with the profile you picked at
+  Ctrl+L), so the account matches your login instead of falling back
+  to anonymous. Re-run Ctrl+L once after updating so origz records
+  which profile the account came from. Fallback chain: browser
+  profile, cookie session, anonymous.
+
 ## v2.1.6 — 2026-12-13
 
 - Gemini verified end-to-end from a clean VM: the modern payload gets

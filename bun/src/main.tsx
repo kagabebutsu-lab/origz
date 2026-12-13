@@ -56,7 +56,7 @@ async function cli(): Promise<number> {
     else rest.push(args[i]);
   }
   const [cmd, ...tail] = rest;
-  if (cmd === "--version" || cmd === "version") { console.log("origz 2.1.6"); return 0; }
+  if (cmd === "--version" || cmd === "version") { console.log("origz 2.2.0"); return 0; }
   if (cmd === "--help" || cmd === "help") {
     console.log([
       "origz — multi-account agent CLI (muse, claude, gemini, copilot, codex, gemini-browser)",

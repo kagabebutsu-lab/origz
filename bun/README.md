@@ -53,7 +53,9 @@ vendor process is killed. Usage percentages are each account's share
 of recorded pool sends, not vendor quota.
 
 Gemini web accounts fail over between each other, keep capped context,
-and stream replies into the chat as they arrive (Esc cancels).
+and stream replies into the chat as they arrive (Esc cancels). Sends go
+through your real browser profile via CDP so the account matches your
+login; cookie replay and anonymous mode are fallbacks.
 
 ## Keys
 

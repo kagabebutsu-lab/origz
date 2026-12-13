@@ -570,7 +570,9 @@ def _firefox_google_candidates():
                 display = _firefox_profile_name(root, profile.name)
                 label = f"{display} ({profile.name})" if display else profile.name
                 out.append({"browser": "firefox", "profile": label,
-                            "cookies": "; ".join(parts), "expiry_ms": 0})
+                            "cookies": "; ".join(parts), "expiry_ms": 0,
+                            "user_data_dir": str(root.parent),
+                            "profile_directory": profile.name})
     return out
 
 
@@ -619,7 +621,9 @@ def gemini_candidates():
                 display = profile_names.get(profile.name)
                 label = f"{display} ({profile.name})" if display else profile.name
                 out.append({"browser": name, "profile": label,
-                            "cookies": "; ".join(parts), "expiry_ms": 0})
+                            "cookies": "; ".join(parts), "expiry_ms": 0,
+                            "user_data_dir": str(root),
+                            "profile_directory": profile.name})
     # Dedupe identical Google sessions across profiles.
     seen, deduped = set(), []
     for c in out:
@@ -882,6 +886,164 @@ def _gemini_anonymous(rq, text):
     return best or None
 
 
+
+_BROWSER_EXECUTABLES = {
+    "brave": ["/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+              "brave-browser", "brave"],
+    "chrome": ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+               "google-chrome", "chromium", "chromium-browser"],
+    "arc": ["/Applications/Arc.app/Contents/MacOS/Arc"],
+    "edge": ["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+             "microsoft-edge"],
+    "chromium": ["/Applications/Chromium.app/Contents/MacOS/Chromium", "chromium"],
+}
+
+
+def _browser_executable(browser):
+    import shutil
+    for candidate in _BROWSER_EXECUTABLES.get(browser, []):
+        if os.path.isabs(candidate) and os.path.exists(candidate):
+            return candidate
+        found = shutil.which(candidate)
+        if found:
+            return found
+    return None
+
+
+def _gemini_cdp(account, text):
+    """Send through the real browser profile via CDP.
+
+    A replayed Chromium cookie jar is device-bound and gets an empty
+    400; fetch() inside the logged-in profile carries the browser's own
+    session proof, so the account actually matches the login.
+    """
+    import subprocess
+    import urllib.request
+    import uuid as _uuid
+    source_file = account_dir(account) / "gemini-source.json"
+    if not source_file.exists():
+        return None
+    source = json.loads(source_file.read_text())
+    executable = _browser_executable(source.get("browser", ""))
+    user_data_dir = source.get("user_data_dir")
+    profile_directory = source.get("profile_directory")
+    if not executable or not user_data_dir or not profile_directory:
+        return None
+    _, WebSocket, *_ = deps()
+    request_uuid = str(_uuid.uuid4()).upper()
+    payload = build_gemini_payload(text, request_uuid)
+    proc = subprocess.Popen(
+        [executable, "--headless=new", "--disable-gpu", "--no-first-run",
+         "--remote-debugging-port=0", f"--user-data-dir={user_data_dir}",
+         f"--profile-directory={profile_directory}", "about:blank"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        port_file = Path(user_data_dir) / "DevToolsActivePort"
+        deadline = time.monotonic() + 20
+        port = None
+        while time.monotonic() < deadline:
+            if port_file.exists():
+                try:
+                    port = port_file.read_text().splitlines()[0].strip()
+                    break
+                except Exception:
+                    pass
+            if proc.poll() is not None:
+                return None
+            time.sleep(0.2)
+        if not port:
+            return None
+        targets = json.loads(urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/json/list", timeout=5).read())
+        page = next((x for x in targets if x.get("type") == "page"), None)
+        if not page:
+            return None
+        ws = WebSocket()
+        ws.connect(page["webSocketDebuggerUrl"], timeout=15)
+        seq = [0]
+        def call(method, params=None):
+            seq[0] += 1
+            mid = seq[0]
+            ws.send_str(json.dumps({"id": mid, "method": method, "params": params or {}}))
+            while True:
+                raw = ws.recv()[0]
+                msg = json.loads(raw.decode() if isinstance(raw, bytes) else raw)
+                if msg.get("id") == mid:
+                    return msg
+        call("Page.enable")
+        call("Page.navigate", {"url": "https://gemini.google.com/app"})
+        # Wait for the app page and its tokens.
+        deadline = time.monotonic() + 30
+        ready = False
+        while time.monotonic() < deadline:
+            r = call("Runtime.evaluate", {
+                "expression": "document.documentElement.innerHTML.includes('SNlM0e')",
+                "returnByValue": True})
+            if r.get("result", {}).get("result", {}).get("value"):
+                ready = True
+                break
+            time.sleep(0.5)
+        if not ready:
+            return None
+        script = """
+        window.__origz = {done:false, status:0, text:"", error:""};
+        (async () => {
+          try {
+            const html = document.documentElement.innerHTML;
+            const grab = k => (html.match(new RegExp('"' + k + '":"([^"]+)"')) || [])[1] || "";
+            const at = grab("SNlM0e"), bl = grab("cfb2h"), fsid = grab("FdrFJe");
+            const lang = grab("TuX5cc") || "en";
+            const params = new URLSearchParams({hl: lang, _reqid: String(10000 + Math.floor(Math.random()*89999)), rt: "c"});
+            if (bl) params.set("bl", bl);
+            if (fsid) params.set("f.sid", fsid);
+            const body = new URLSearchParams({at, "f.req": PAYLOAD});
+            const res = await fetch("/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?" + params, {
+              method: "POST", credentials: "include",
+              headers: {"Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                        "X-Same-Domain": "1",
+                        "x-goog-ext-525005358-jspb": JSON.stringify([REQ_UUID, 1])},
+              body});
+            window.__origz.status = res.status;
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            while (true) {
+              const {done, value} = await reader.read();
+              if (done) break;
+              window.__origz.text += decoder.decode(value, {stream:true});
+            }
+          } catch (e) { window.__origz.error = String(e); }
+          window.__origz.done = true;
+        })();
+        "started"
+        """.replace("PAYLOAD", json.dumps(payload)).replace("REQ_UUID", json.dumps(request_uuid))
+        call("Runtime.evaluate", {"expression": script, "returnByValue": True})
+        deadline = time.monotonic() + 120
+        best = ""
+        while time.monotonic() < deadline:
+            r = call("Runtime.evaluate", {
+                "expression": "JSON.stringify(window.__origz || {})",
+                "returnByValue": True})
+            value = r.get("result", {}).get("result", {}).get("value", "{}")
+            state = json.loads(value)
+            candidate = parse_gemini_reply(state.get("text", ""))
+            if len(candidate) > len(best):
+                best = candidate
+                _emit({"event": "partial", "text": best})
+            if state.get("done"):
+                if state.get("status") == 200 and best:
+                    return best
+                return None
+            time.sleep(0.3)
+        return best or None
+    except Exception:
+        return None
+    finally:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+
 def gemini_send(account, text):
     """Gemini web chat using the extracted Google session cookies."""
     import random
@@ -891,6 +1053,11 @@ def gemini_send(account, text):
     if not cookie_file.exists():
         raise RuntimeError(f"no Gemini login for {account} — Ctrl+L and pick a browser profile signed in to Google")
     cookies = cookie_file.read_text().strip()
+    _emit({"event": "progress", "step": "sending through your browser profile"})
+    via_browser = _gemini_cdp(account, text)
+    if via_browser:
+        _emit({"event": "partial", "text": via_browser})
+        return {"reply": via_browser, "via_browser": True}
     session, impersonate = _gemini_session(rq, cookies)
     # Rotate __Secure-1PSIDTS through the same session (throttled).
     try:
@@ -985,6 +1152,9 @@ def handle(req):
         path = account_dir(account) / "gemini-cookies.txt"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(c["cookies"]); os.chmod(path, 0o600)
+        source = {k: c.get(k) for k in
+                  ("browser", "profile", "user_data_dir", "profile_directory")}
+        (path.parent / "gemini-source.json").write_text(json.dumps(source))
         return {"source": f"{c['browser']} · {c['profile']}"}
     if cmd == "gemini_send":
         return gemini_send(account, req["text"])

@@ -82,7 +82,7 @@ export async function doctor(): Promise<number> {
           const res = await bridge.call(
             { cmd: "gemini_send", account: account.name, text: "Reply with exactly: OK" }, 150_000);
           add(`gemini login ${account.name}`, /ok/i.test(res.reply),
-            res.reply.slice(0, 60) + (res.anonymous ? " (anonymous fallback — session rejected)" : ""));
+            res.reply.slice(0, 60) + (res.via_browser ? " (via your browser profile)" : res.anonymous ? " (anonymous fallback — session rejected)" : ""));
         } catch (e: any) {
           add(`gemini login ${account.name}`, false, e.message.slice(0, 200));
           // Print the sanitized diagnostic log so one doctor paste is
