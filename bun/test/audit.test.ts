@@ -180,7 +180,7 @@ esac
     const { origzHome } = sandbox();
     const version = run(origzHome, ["--version"]);
     expect(version.exitCode).toBe(0);
-    expect(version.stdout.toString()).toContain("2.2.0");
+    expect(version.stdout.toString()).toContain("2.3.0");
     expect(run(origzHome, ["--help"]).exitCode).toBe(0);
   });
 });
@@ -248,5 +248,22 @@ describe("context cap", () => {
     expect(CONTEXT_CHAR_LIMIT).toBe(12000);
     expect(typeof contextualPrompt).toBe("function");
     expect(typeof saveContext).toBe("function");
+  });
+});
+
+describe("agentic workspace tools", () => {
+  test("read/list/search/write stay inside workspace", async () => {
+    const { executeTool, parseToolCall, resolveInWorkspace } = await import("../src/workspace");
+    const root = mkdtempSync(join(tmpdir(), "origz-ws-"));
+    writeFileSync(join(root, "hello.txt"), "halo dunia\nbaris kedua");
+    expect(await executeTool(root, { tool: "read", path: "hello.txt" })).toContain("halo");
+    expect(await executeTool(root, { tool: "list", path: "." })).toContain("hello.txt");
+    expect(await executeTool(root, { tool: "search", query: "kedua" })).toContain("hello.txt:2");
+    await executeTool(root, { tool: "write", path: "sub/new.txt", content: "baru" });
+    expect(readFileSync(join(root, "sub/new.txt"), "utf8")).toBe("baru");
+    expect(() => resolveInWorkspace(root, "../escape.txt")).toThrow("escapes");
+    const call = parseToolCall('```origz-tool\n{"tool":"read","path":"hello.txt"}\n```');
+    expect(call?.tool).toBe("read");
+    expect(parseToolCall("jawaban biasa")).toBeNull();
   });
 });

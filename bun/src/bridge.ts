@@ -14,7 +14,7 @@ const BRIDGE = join(HERE, "..", "bridge", "bridge.py");
 const VENV = join(ORIGZ_HOME, "bridge-venv");
 
 export interface Account { name: string; provider: string }
-export interface Config { default: string; accounts: Account[] }
+export interface Config { default: string; accounts: Account[]; workspace?: string }
 
 export const PROVIDERS = ["muse", "claude", "gemini", "copilot", "gemini-browser", "codex"];
 export function validAccountName(name: string): boolean {
@@ -48,12 +48,15 @@ function sanitizeConfig(raw: any): Config | null {
     seen.add(name);
     accounts.push({ name, provider });
   }
+  const workspace = typeof raw.workspace === "string" && raw.workspace
+    ? raw.workspace : undefined;
   if (!accounts.length)
-    return { default: validAccountName(String(raw.default ?? "")) ? raw.default : "muse-office", accounts: [] };
+    return { default: validAccountName(String(raw.default ?? "")) ? raw.default : "muse-office", accounts: [], workspace };
   const fallback = accounts[0].name;
   return {
     default: accounts.some(a => a.name === raw.default) ? raw.default : fallback,
     accounts,
+    workspace,
   };
 }
 
@@ -106,6 +109,7 @@ export function renameAccount(cfg: Config, oldName: string, newName: string): Co
   if (cfg.accounts.some(a => a.name === newName && a.name !== oldName))
     throw new Error(`account ${newName} already exists`);
   return {
+    ...cfg,
     default: cfg.default === oldName ? newName : cfg.default,
     accounts: cfg.accounts.map(a => a.name === oldName ? { ...a, name: newName } : a),
   };

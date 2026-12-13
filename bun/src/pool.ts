@@ -53,6 +53,7 @@ function usageOf(state: PoolState, name: string): Usage {
 }
 
 export interface PoolOptions {
+  workspace?: string;
   /** Try this account first, then the rest of the pool. */
   preferred?: string;
   /** Only ever use this account. */
@@ -124,7 +125,7 @@ export function scrubEnv(env: Record<string, string | undefined>) {
   return env;
 }
 
-function providerCommand(provider: string, account: string, prompt: string) {
+function providerCommand(provider: string, account: string, prompt: string, workspace?: string) {
   const dir = accountDir(account);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const env = scrubEnv({ ...process.env });
@@ -140,7 +141,8 @@ function providerCommand(provider: string, account: string, prompt: string) {
       env.CODEX_HOME = dir;
       const out = join(dir, ".last-message.txt");
       return {
-        cmd: ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only",
+        cmd: ["codex", "exec", "--skip-git-repo-check", "--sandbox",
+          workspace ? "workspace-write" : "read-only",
           "--color", "never", "-o", out, prompt],
         env, outFile: out,
       };
@@ -156,9 +158,9 @@ function providerCommand(provider: string, account: string, prompt: string) {
 }
 
 async function runProvider(provider: string, account: string, prompt: string, options: PoolOptions): Promise<string> {
-  const { cmd, env, outFile } = providerCommand(provider, account, prompt) as any;
+  const { cmd, env, outFile } = providerCommand(provider, account, prompt, options.workspace) as any;
   if (options.signal?.aborted) throw new Error("cancelled");
-  const proc = Bun.spawn(cmd, { env, stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn(cmd, { env, cwd: options.workspace, stdout: "pipe", stderr: "pipe" });
   const onAbort = () => { try { proc.kill(); } catch { /* already gone */ } };
   options.signal?.addEventListener("abort", onAbort, { once: true });
   const timer = setTimeout(() => { try { proc.kill(); } catch { /* ignore */ } },

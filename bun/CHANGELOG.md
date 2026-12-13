@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.3.0 — 2026-12-13
+
+- Agentic workspace: `/workspace /path/to/project` (or
+  `origz workspace <path>`). Gemini and Muse receive the project tree
+  plus host-read relevant file contents, and can call local tools
+  (list/read/search/write/run) in a loop, path-guarded to the folder.
+  Pool CLIs (Claude/Gemini/Copilot/Codex) run with the workspace as
+  cwd; Codex gets workspace-write sandbox there.
+- Gemini CDP transport copies a minimal profile (no Brave singleton
+  lock) and logs the exact failure reason for diagnosis.
+
 ## v2.2.0 — 2026-12-13
 
 - Gemini web now sends through the real browser profile via CDP

@@ -40,6 +40,14 @@ default, Enter switches. Ctrl+L logs in the active account:
   API-key environment variables are scrubbed so accounts cannot
   silently share one key.
 
+## Agentic workspace
+
+`/workspace /path/to/project` points origz at a local folder (or
+`origz workspace <path>`, `/workspace off` clears). Gemini and Muse
+then receive the project tree and host-read relevant files, and can
+call local tools — list, read, search, write, run — in a loop, guarded
+to that folder. Pool CLIs run with the workspace as their cwd.
+
 ## Pool, rotation, failover
 
 Claude, Gemini, Copilot, and Codex accounts form a pool. Sends rotate

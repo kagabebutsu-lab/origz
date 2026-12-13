@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Bridge, PROVIDERS, addAccount, ensureBridgeDeps, hasLogin, loadConfig, loginState, renameAccount, renameAccountDir, saveConfig, trashAccountDir, type Config } from "./bridge";
 import { POOL_PROVIDERS, STRATEGIES, appendContext, bar, contextualPrompt, loadContext, loadPool, poolAccounts, poolSendAll, poolStatus, savePool, scrubEnv, usageLines, usagePercent } from "./pool";
 import { summarize, type PanelItem } from "./panel";
+import { executeTool, parseToolCall, toolInstructions, workspaceContext } from "./workspace";
 import { Markdown } from "./markdown";
 
 const DARK = {
@@ -364,6 +365,18 @@ export function App() {
         }
         return;
       }
+      if (name === "workspace") {
+        if (!rest.length) {
+          setMsgs(m => [...m, { role: "origz", text: cfg.workspace
+            ? `workspace: ${cfg.workspace}\nGemini, Muse, and pool CLIs work in this folder. /workspace off to clear.`
+            : "no workspace set — /workspace /path/to/project" }]);
+          return;
+        }
+        const next = { ...cfg, workspace: rest[0] === "off" ? undefined : rest.join(" ") };
+        setCfg(next); saveConfig(next);
+        setStatus(next.workspace ? `workspace: ${next.workspace}` : "workspace cleared");
+        return;
+      }
       const panel = [...MUSE_VIEWS, ...POOL_VIEWS].find(v => v.toLowerCase() === name);
       if (panel) return openPanel(panel);
       setStatus(`unknown /${name} — /help /login /add /account /new /main /threads`);
@@ -380,11 +393,23 @@ export function App() {
         let lastError: Error | null = null;
         for (const name of order) {
           try {
-            const res = await b.call(
-              { cmd: "gemini_send", account: name, text: contextualPrompt(name, text) }, 150_000);
-            appendContext(name, text, res.reply);
+            let prompt = cfg.workspace
+              ? `${workspaceContext(cfg.workspace, text)}\n\n${toolInstructions(cfg.workspace)}\n\nTask: ${text}`
+              : contextualPrompt(name, text);
+            let reply = "";
+            for (let step = 0; step < 8; step++) {
+              const res = await b.call(
+                { cmd: "gemini_send", account: name, text: prompt }, 150_000);
+              reply = res.reply;
+              const call = cfg.workspace ? parseToolCall(reply) : null;
+              if (!call) break;
+              setStatus(`tool: ${call.tool} ${call.path ?? call.query ?? call.command ?? ""}`);
+              const result = await executeTool(cfg.workspace!, call);
+              prompt = `Tool result (${call.tool}):\n${result}\n\nContinue the task. Call another tool or give the final answer.`;
+            }
+            appendContext(name, text, reply);
             setPartial("");
-            setMsgs(m => [...m, { role: name, text: res.reply }]);
+            setMsgs(m => [...m, { role: name, text: reply }]);
             setStatus(name === account ? "done" : `failover: ${account} → ${name}`);
             return;
           } catch (e: any) { lastError = e; }
@@ -398,8 +423,8 @@ export function App() {
       const controller = new AbortController();
       abortRef.current = controller;
       poolSendAll(provider, text, pinned
-        ? { pinned: account, signal: controller.signal }
-        : { preferred: account, signal: controller.signal })
+        ? { pinned: account, signal: controller.signal, workspace: cfg.workspace }
+        : { preferred: account, signal: controller.signal, workspace: cfg.workspace })
         .then(res => {
           setMsgs(m => [...m, { role: res.account, text: res.text }]);
           setStatus(res.tried.length > 1
@@ -417,8 +442,20 @@ export function App() {
       return;
     }
     run(`${account} is thinking`, async b => {
-      const res = await b.call({ cmd: "send", account, text, thread: activeThread, wait: 300 }, 330_000);
-      setMsgs(m => [...m, { role: account, text: res.reply ?? res.note ?? "(no reply)" }]);
+      let prompt = cfg.workspace
+        ? `${workspaceContext(cfg.workspace, text)}\n\n${toolInstructions(cfg.workspace)}\n\nTask: ${text}`
+        : text;
+      let reply = "(no reply)";
+      for (let step = 0; step < 8; step++) {
+        const res = await b.call({ cmd: "send", account, text: prompt, thread: activeThread, wait: 300 }, 330_000);
+        reply = res.reply ?? res.note ?? "(no reply)";
+        const call = cfg.workspace ? parseToolCall(reply) : null;
+        if (!call) break;
+        setStatus(`tool: ${call.tool} ${call.path ?? call.query ?? call.command ?? ""}`);
+        const result = await executeTool(cfg.workspace!, call);
+        prompt = `Tool result (${call.tool}):\n${result}\n\nContinue the task. Call another tool or give the final answer.`;
+      }
+      setMsgs(m => [...m, { role: account, text: reply }]);
       setAnswered(prev => new Set(prev).add(activeThread ?? "main"));
       setStatus("done");
     });

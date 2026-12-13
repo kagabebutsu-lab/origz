@@ -932,13 +932,32 @@ def _gemini_cdp(account, text):
     _, WebSocket, *_ = deps()
     request_uuid = str(_uuid.uuid4()).upper()
     payload = build_gemini_payload(text, request_uuid)
+    # Copy a minimal profile so a running Brave (singleton lock) cannot
+    # block the headless instance. Local State carries the os_crypt key.
+    import shutil
+    import tempfile
+    copy_root = Path(tempfile.mkdtemp(prefix="origz-profile-"))
+    try:
+        shutil.copy2(Path(user_data_dir) / "Local State", copy_root / "Local State")
+        src_profile = Path(user_data_dir) / profile_directory
+        dst_profile = copy_root / profile_directory
+        dst_profile.mkdir(parents=True)
+        for rel in ("Network/Cookies", "Cookies", "Preferences", "Secure Preferences"):
+            src = src_profile / rel
+            if src.exists():
+                dst = dst_profile / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+        launch_dir = str(copy_root)
+    except Exception:
+        launch_dir = user_data_dir
     proc = subprocess.Popen(
         [executable, "--headless=new", "--disable-gpu", "--no-first-run",
-         "--remote-debugging-port=0", f"--user-data-dir={user_data_dir}",
+         "--remote-debugging-port=0", f"--user-data-dir={launch_dir}",
          f"--profile-directory={profile_directory}", "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        port_file = Path(user_data_dir) / "DevToolsActivePort"
+        port_file = Path(launch_dir) / "DevToolsActivePort"
         deadline = time.monotonic() + 20
         port = None
         while time.monotonic() < deadline:
@@ -949,9 +968,12 @@ def _gemini_cdp(account, text):
                 except Exception:
                     pass
             if proc.poll() is not None:
+                _log_gemini_error(account, 0, "",
+                                  f"cdp: browser exited early code={proc.returncode} launch_dir={'copy' if launch_dir != user_data_dir else 'original'}")
                 return None
             time.sleep(0.2)
         if not port:
+            _log_gemini_error(account, 0, "", "cdp: DevToolsActivePort timeout")
             return None
         targets = json.loads(urllib.request.urlopen(
             f"http://127.0.0.1:{port}/json/list", timeout=5).read())
@@ -984,6 +1006,7 @@ def _gemini_cdp(account, text):
                 break
             time.sleep(0.5)
         if not ready:
+            _log_gemini_error(account, 0, "", "cdp: SNlM0e token never appeared in page")
             return None
         script = """
         window.__origz = {done:false, status:0, text:"", error:""};
@@ -1032,14 +1055,22 @@ def _gemini_cdp(account, text):
             if state.get("done"):
                 if state.get("status") == 200 and best:
                     return best
+                _log_gemini_error(account, state.get("status", 0),
+                                  state.get("text", "")[:2000],
+                                  f"cdp: fetch done status={state.get('status')} error={state.get('error')}")
                 return None
             time.sleep(0.3)
         return best or None
-    except Exception:
+    except Exception as e:
+        _log_gemini_error(account, 0, "", f"cdp: exception {type(e).__name__}: {e}")
         return None
     finally:
         try:
             proc.terminate()
+        except Exception:
+            pass
+        try:
+            shutil.rmtree(copy_root, ignore_errors=True)
         except Exception:
             pass
 

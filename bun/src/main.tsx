@@ -56,7 +56,7 @@ async function cli(): Promise<number> {
     else rest.push(args[i]);
   }
   const [cmd, ...tail] = rest;
-  if (cmd === "--version" || cmd === "version") { console.log("origz 2.2.0"); return 0; }
+  if (cmd === "--version" || cmd === "version") { console.log("origz 2.3.0"); return 0; }
   if (cmd === "--help" || cmd === "help") {
     console.log([
       "origz — multi-account agent CLI (muse, claude, gemini, copilot, codex, gemini-browser)",
@@ -67,7 +67,7 @@ async function cli(): Promise<number> {
       "       origz status | threads | history [--all] | send <text> | exec <account> <prompt>",
       "       origz pool status|strategy <s>|send <provider> <prompt>",
       "       origz feed|goals|ideas|tasks|mail|spaces|connectors|peers|voices|activity|search|approvals",
-      "       origz usage | resume <account> | guard scan <text|file> | skills",
+      "       origz workspace [path|off] | usage | resume <account> | guard scan <text|file> | skills",
       "       origz raw <method> [json] | update | --version",
       "       [--account <name>] [--json]",
     ].join("\n"));
